@@ -1,0 +1,25 @@
+0059: the soft watchdog no longer panics an idle phone when a pet looks newer than the tick.
+
+Boot 30e on b58 (phone idle, every CPU in machine_idle): "SWEET softdog: WDT pet thread silent 1537228672809 ms",
+a panic. The pet thread's mach_absolute_time was later than the ticking core's own reading, so now - last wrapped.
+A pet in the future now counts as a pet just now.
+
+diff --git a/iokit/Kernel/arm/SweetSocWatchdog.cpp b/iokit/Kernel/arm/SweetSocWatchdog.cpp
+index 7b84b91..e308fe0 100644
+--- a/iokit/Kernel/arm/SweetSocWatchdog.cpp
++++ b/iokit/Kernel/arm/SweetSocWatchdog.cpp
+@@ -117,6 +117,14 @@ sweet_softdog_tick(unsigned cpu, uint64_t pc)
+ 		}
+ 	}
+ 	uint64_t last = sweet_sd_last;
++	/*
++	 * 0059: a pet stamped "after" this tick's own reading (the counters of two cores a hair apart) made now - last
++	 * wrap to 48 years and the watchdog panicked an idle phone ("silent 1537228672809 ms", 2026-12-02). A pet in
++	 * the future is a pet just now.
++	 */
++	if (last != 0 && now < last) {
++		return;
++	}
+ 	if (last != 0 && now - last >= sweet_sd_limit / 2 &&
+ 	    !__atomic_exchange_n(&sweet_sd_warned, 1, __ATOMIC_RELAXED)) {
+ 		uint64_t half_ns = 0;

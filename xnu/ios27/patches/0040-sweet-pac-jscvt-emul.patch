@@ -1,0 +1,147 @@
+0040: emulate FEAT_PAuth (non-hint) and FEAT_JSCVT FJCVTZS for 64-bit user code on the SM8150.
+
+Apply on top of 0012 (same file, same SWEET block). The A76/A55 have neither pointer authentication nor
+FJCVTZS. The iOS 27 userland is arm64e and JavaScriptCore's JIT emits both at run time, so rewriting the images
+on disk (tools/pac/lower-macho.py style lowering) cannot cover them, and any app binary that was not lowered
+hits them at launch. Hint-space PACIASP/AUTIASP/XPACLRI are NOPs on this CPU and never trap.
+
+  - BRAA/BRAAZ/BRAB/BRABZ, BLRAA*/BLRAB*, RETAA/RETAB: the plain branch to the unauthenticated register.
+  - PAC*/AUT*/XPAC* (incl. the Z forms): the register keeps its value. PACGA: 0.
+  - LDRAA/LDRAB (offset and pre-index): a plain 8-byte load (single-copy atomic when aligned, via 0012's helper).
+  - FJCVTZS Wd, Dn: JS ToInt32 of the saved user NEON register, Z = exact, N = C = V = 0. FPSR is not touched.
+
+A trap costs hundreds to ~1500 cycles: this is the safety net for JIT output and stragglers, not a way to run
+unlowered code at speed. The first 32 emulations are logged by 0012's sweet_emul_log.
+The decoder is written from the ARM ARM encodings and unit-tested on the host (20M random doubles against a
+reference ToInt32, plus the branch/load encodings); it has not been built into XNU. The NEON accessor
+(machine.uNeon, neon_state64(), ->v.q[]) is the xnu-12377 one; check it compiles in your tree.
+
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1240,6 +1240,98 @@
+ 	return copyout((const char *)&v, addr, bytes);
+ }
+ 
++/*
++ * FEAT_JSCVT FJCVTZS: double -> int32 the way JavaScript's ToInt32 does it (truncate, modulo 2^32, NaN and
++ * infinity give 0). Returns the Z flag: the conversion was exact (an integer inside the int32 range, not -0.0).
++ */
++static bool
++sweet_fjcvtzs(uint64_t b, uint32_t *res)
++{
++	bool neg = (b >> 63) != 0;
++	int e = (int)((b >> 52) & 0x7ff);
++	uint64_t m = b & ((1ULL << 52) - 1);
++	bool exact = false;
++
++	*res = 0;
++	if (e == 0x7ff) {
++		return false;                       /* NaN, infinity */
++	}
++	if (e == 0) {
++		return m == 0 && !neg;              /* +0.0 is exact; -0.0 and denormals are not */
++	}
++	e -= 1023;
++	if (e < 0) {
++		return false;                       /* 0 < |x| < 1 truncates to 0, inexact */
++	}
++	uint64_t full = (1ULL << 52) | m;
++	if (e >= 52) {                          /* an integer, but at least 2^52: only the low 32 bits count */
++		*res = (e - 52 < 32) ? (uint32_t)(full << (e - 52)) : 0;
++	} else {
++		unsigned sh = 52 - (unsigned)e;
++		uint64_t mag = full >> sh;
++		exact = (full & ((1ULL << sh) - 1)) == 0 && (neg ? mag <= 0x80000000ULL : mag <= 0x7fffffffULL);
++		*res = (uint32_t)mag;
++	}
++	if (neg) {
++		*res = 0u - *res;
++	}
++	return exact;
++}
++
++/*
++ * FEAT_PAuth outside the HINT space (PACIASP, AUTIBSP, XPACLRI and friends are NOPs on the A76, no trap). The
++ * iOS 27 userland is arm64e and JavaScriptCore's JIT emits these at run time. Nothing is ever signed on this
++ * CPU: PAC*, AUT* and XPAC* leave the register alone, the authenticated branches and loads are the plain ones,
++ * PACGA gives 0 (what tools/pac lowering gives every signer and verifier). Returns true when emulated.
++ */
++static bool
++sweet_emulate_pac(arm_saved_state_t *state, uint32_t instr)
++{
++	uint64_t pc = saved_state64(state)->pc, npc = pc + 4;
++
++	if ((instr & 0xfe1ff800) == 0xd61f0800) {                /* BRAA*, BLRAA*, RETAA, RETAB */
++		unsigned opc = (instr >> 21) & 7, rn = (instr >> 5) & 31, rm = instr & 31;
++		bool has_mod = (instr >> 24) & 1;                    /* clear: the Z forms, zero modifier, Rm is 31 */
++		if (opc == 2 && !has_mod && rn == 31 && rm == 31) {  /* RETAA / RETAB */
++			npc = sweet_xreg(state, 30, false);
++		} else if (opc <= 1 && (has_mod || rm == 31)) {      /* BRAA* / BLRAA* */
++			npc = sweet_xreg(state, rn, false);
++			if (opc == 1) {
++				sweet_set_xreg(state, 30, pc + 4);
++			}
++		} else {
++			return false;
++		}
++	} else if ((instr & 0xffff8000) == 0xdac10000 && ((instr >> 10) & 0x3f) <= 0x11) {
++		/* PACIA..PACDB, AUTIA..AUTDB, the Z forms, XPACI, XPACD: Rd keeps its value */
++	} else if ((instr & 0xffe0fc00) == 0x9ac03000) {         /* PACGA Xd, Xn, Xm|SP */
++		sweet_set_xreg(state, instr & 31, 0);
++	} else if ((instr & 0xff200400) == 0xf8200400) {         /* LDRAA / LDRAB Xt, [Xn|SP, #simm10 * 8]{!} */
++		unsigned rn = (instr >> 5) & 31, rt = instr & 31;
++		bool wb = (instr >> 11) & 1;
++		uint64_t raw = (((instr >> 22) & 1) << 9) | ((instr >> 12) & 0x1ff);
++		int64_t off = ((int64_t)(raw << 54)) >> 54;          /* S:imm9, sign extended */
++		user_addr_t addr = (user_addr_t)(sweet_xreg(state, rn, true) + (uint64_t)(off * 8));
++		uint64_t v;
++		if (sweet_user_load(addr, 8, &v)) {
++			return false;
++		}
++		if (wb) {
++			if (rn == 31) {
++				saved_state64(state)->sp = addr;
++			} else {
++				sweet_set_xreg(state, rn, addr);
++			}
++		}
++		sweet_set_xreg(state, rt, v);
++	} else {
++		return false;
++	}
++	sweet_emul_log("EMUL", state, instr, &sweet_emul_logged, 32);
++	saved_state64(state)->pc = npc;
++	return true;
++}
++
+ /* Returns true when the instruction was emulated (pc advanced). */
+ static bool
+ sweet_emulate_user(arm_saved_state_t *state, uint32_t instr)
+@@ -1260,6 +1352,10 @@
+ 		return true;
+ 	}
+ 
++	if (sweet_emulate_pac(state, instr)) {                   /* FEAT_PAuth outside the HINT space */
++		return true;
++	}
++
+ 	if (instr == 0xd500401f) {                               /* CFINV */
+ 		cpsr ^= C;
+ 	} else if ((instr & 0xffe07c10) == 0xba000400) {         /* RMIF Xn, #shift, #mask */
+@@ -1286,6 +1382,16 @@
+ 	} else if ((instr & 0xffffffe0) == 0xd51b42a0) {         /* MSR DIT, Xt: ignored */
+ 	} else if ((instr & 0xffffffe0) == 0xd53b42a0) {         /* MRS Xt, DIT: 0 */
+ 		sweet_set_xreg(state, instr & 31, 0);
++	} else if ((instr & 0xfffffc00) == 0x1e7e0000) {         /* FJCVTZS Wd, Dn (FEAT_JSCVT) */
++		uint64_t bits = 0;                                   /* FP state never used: all registers read 0 */
++		if (current_thread()->machine.uNeon != NULL) {
++			arm_neon_saved_state64_t *ns = neon_state64(current_thread()->machine.uNeon);
++			bits = ((uint64_t *)&ns->v.q[(instr >> 5) & 31])[0];
++		}
++		uint32_t r;
++		bool exact = sweet_fjcvtzs(bits, &r);
++		sweet_set_xreg(state, instr & 31, r);
++		cpsr = (cpsr & ~(N | Z | C | V)) | (exact ? Z : 0);
+ 	} else {
+ 		sweet_emul_log("UNDEF", state, instr, &sweet_undef_logged, 64);
+ 		return false;

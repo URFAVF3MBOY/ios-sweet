@@ -1,0 +1,156 @@
+0038: iOS 27.2 (24B119) IOSurface ABI for SweetSurface: selector 13 answers the 0x28-byte limits struct, and lock results
+(sel 0 create, 4 lookup, 34 port lookup) use the 0xc68-byte layout. Callers that allow only 0x18 / 0xa68 bytes (iOS 16)
+keep the old layouts, so the same SweetSurface.cpp serves both.
+
+Evidence (boot 28t, early dmesg): IOCoreSurfaceRoot registered at 33.5 s, backboardd opens it and logs one "sel 13" at
+44.8 s, then nothing: no create, no lookup, no swap with a surface; SpringBoard's IOSurfaceSharedEventAddEventListener
+fails right after it opens the root. That is the iOS 26 symptom (ios-guacamole NOTES, 2026-11-13).
+
+Layout read from the 27.2 IOSurface.framework in the dyld cache (not copied from guacamole's 23F84 diff):
+- _iosConnectInitalize: IOConnectCallMethod(sel 13) into _ioSurfaceLimits (0x28 bytes), then requires u16 +0x22 == 1.
+  Readers: +0x00 u32 offset align mask, +0x04 u32 row align mask, +0x08/+0x10/+0x18 u64 max BytesPerRow/Width/Height
+  (IOSurfaceClientGetPropertyMaximum), +0x20 u8 "indexed timestamps in shared page" (left 0).
+- Lock result copied to IOSurfaceClient + 0x70 (result offset = client offset - 0x70): +0x00 base, +0x08 state page, +0x10
+  timestamp page, +0x18 u32 id, +0x20/+0x28/+0x30/+0x38/+0x40 u64 allocSize/width/height/bytesPerRow/bufferOffset,
+  +0x48 u32 pixel format, +0x58 u32 plane count, +0x60 u16 bytes/element, +0x62/+0x63 element w/h, +0x64 u32 cache mode,
+  +0x70 u32 parent id, +0x74 u32 slice count, planes from +0x88, 0x98 bytes each: +0x00/+0x08 u64 width/height, +0x18 u64
+  offset, +0x20 u64 bytes per row, +0x28 u64 size, +0x30 u16 bytes/element, +0x32/+0x33 element w/h, +0x6c u8 compression.
+- This also gives the limits maxima that guacamole's 0214 adds (BaseBoard refuses surfaces over a maximum of 0) and the plane
+  row at +0x20 that its 0215 fixes.
+
+UNTESTED on the device. Not changed: create() still reads an XML property dictionary; if the 27.2 framework sends the
+binary form, the log shows "HOTDOGB SURF: create: bad property dictionary" and OSUnserializeBinary is next.
+
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -65,6 +65,8 @@
+ };
+ 
+ #define SWEET_SURFACE_RESULT_SIZE       0xa68
++#define SWEET_SURFACE_RESULT_SIZE26     0xc68   /* 0038: iOS 27.2 lock result */
++#define SWEET_SURFACE_LIMITS_SIZE26     0x28
+ #define SWEET_SURFACE_MAX_ID            4096
+ #define SWEET_SURFACE_MAX_DIM           16384
+ #define SWEET_SURFACE_MAX_ALLOC         (256u << 20)
+@@ -756,6 +758,60 @@
+ 	return kIOReturnSuccess;
+ }
+ 
++/* Bytes the caller's output buffer can take. */
++static uint32_t
++sweet_out_capacity(IOExternalMethodArguments *args)
++{
++	if (args->structureOutputDescriptor != NULL) {
++		return (uint32_t)args->structureOutputDescriptor->getLength();
++	}
++	return args->structureOutput != NULL ? args->structureOutputSize : 0;
++}
++
++/*
++ * 0038: iOS 27.2 IOSurface.framework's lock result, 0xc68 bytes, copied to IOSurfaceClient + 0x70 by
++ * __ioSurfaceClientCreateWithLockResult (offsets below are client offset - 0x70; read off the
++ * _IOSurfaceClientGet* accessors of 24B119). Fields are 64-bit now and a plane record is 0x98 bytes at +0x88.
++ * IOSurfaceClientGetBaseAddress = u64 at +0x00 plus u64 at +0x40, so +0x40 is the surface's offset and +0x00 the
++ * mapping's start; a plane's base is +0x00 plus the plane's own offset. A byte equal to 1 at plane +0x6c means
++ * compressed (no CPU address): left 0. The shared state page keeps the seed at +0xc as before; the timestamp page's
++ * detach code is read at +0x28 now (not +0x20).
++ */
++static void
++sweet_surface_fill_result26(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
++{
++	bzero(out, SWEET_SURFACE_RESULT_SIZE26);
++	put64(out, 0x00, ref->base);
++	put64(out, 0x08, ref->state->getAddress());
++	put64(out, 0x10, ref->state->getAddress() + SWEET_SURFACE_TIMESTAMPS);
++	put32(out, 0x18, s->id);
++	put64(out, 0x20, s->allocSize);
++	put64(out, 0x28, s->width);
++	put64(out, 0x30, s->height);
++	put64(out, 0x38, s->bytesPerRow);
++	put64(out, 0x40, s->offset);
++	put32(out, 0x48, s->pixelFormat);
++	put32(out, 0x58, s->planeCount);
++	memcpy(out + 0x60, &s->bytesPerElement, 2);
++	out[0x62] = s->elementWidth;
++	out[0x63] = s->elementHeight;
++	put32(out, 0x64, s->cacheMode);
++	put32(out, 0x70, s->parentID);
++	put32(out, 0x74, 1);                    /* slice count */
++	for (uint32_t i = 0; i < s->planeCount; i++) {
++		uint8_t *p = out + 0x88 + i * 0x98;
++		const struct sweet_surface_plane *pl = &s->planes[i];
++		put64(p, 0x00, pl->width);
++		put64(p, 0x08, pl->height);
++		put64(p, 0x18, pl->offset);
++		put64(p, 0x20, pl->bytesPerRow);
++		put64(p, 0x28, pl->size);
++		memcpy(p + 0x30, &pl->bytesPerElement, 2);
++		p[0x32] = pl->elementWidth;
++		p[0x33] = pl->elementHeight;
++	}
++}
++
+ /* Map s for this client and answer with its lock result. Takes s's user count. */
+ IOReturn
+ IOSurfaceRootUserClient::returnSurface(SweetSurface *s, IOExternalMethodArguments *args)
+@@ -766,16 +822,23 @@
+ 	if (ret != kIOReturnSuccess) {
+ 		return ret;
+ 	}
+-	uint8_t *out = (uint8_t *)IOMallocZeroData(SWEET_SURFACE_RESULT_SIZE);
++	/* 0038: the iOS 27.2 library asks for 0xc68 bytes (the iOS 16 one 0xa68). */
++	bool new_abi = sweet_out_capacity(args) >= SWEET_SURFACE_RESULT_SIZE26;
++	uint32_t size = new_abi ? SWEET_SURFACE_RESULT_SIZE26 : SWEET_SURFACE_RESULT_SIZE;
++	uint8_t *out = (uint8_t *)IOMallocZeroData(size);
+ 	if (out == NULL) {
+ 		ret = kIOReturnNoMemory;
+ 	} else {
+-		sweet_surface_fill_result(s, ref, out);
++		if (new_abi) {
++			sweet_surface_fill_result26(s, ref, out);
++		} else {
++			sweet_surface_fill_result(s, ref, out);
++		}
+ 		if (existing) {
+ 			put64(out, 0x00, ~0ULL);        /* "already yours": use the cached client */
+ 		}
+-		ret = sweet_struct_out(args, out, SWEET_SURFACE_RESULT_SIZE);
+-		IOFreeData(out, SWEET_SURFACE_RESULT_SIZE);
++		ret = sweet_struct_out(args, out, size);
++		IOFreeData(out, size);
+ 	}
+ 	if (ret != kIOReturnSuccess && !existing) {
+ 		/* The caller never learns the id: undo this create/lookup. */
+@@ -964,11 +1027,31 @@
+ 
+ 	switch (selector) {
+ 	case kSweetSurfaceLimits: {
++		/*
++		 * 0038: iOS 27.2 (24B119) IOSurface.framework, _iosConnectInitalize (disassembled from the dyld cache):
++		 * IOConnectCallMethod(sel 13) with a 0x28-byte output into _ioSurfaceLimits, then it requires the u16 at
++		 * +0x22 to be 1, else it closes the connection (CA: "failed to allocate IOSurface", every swap with no
++		 * surface). Layout, from its readers: +0x00 u32 offset alignment mask (IOSurfaceOffset, PlaneOffset,
++		 * PlaneBase), +0x04 u32 bytes-per-row alignment mask, +0x08/+0x10/+0x18 u64 maximum BytesPerRow/Width/Height
++		 * (IOSurfaceClientGetPropertyMaximum, also the Plane* keys), +0x20 u8: 1 = indexed timestamps are read
++		 * straight from the shared page (left 0: the selector path, which is accepted below), +0x22 u16 version.
++		 * The iOS 16 caller asks for 0x18 and keeps its layout (version at +0x16).
++		 */
++		sweet_surf_log_once("sel", selector);
++		if (sweet_out_capacity(args) >= SWEET_SURFACE_LIMITS_SIZE26) {
++			uint8_t limits[SWEET_SURFACE_LIMITS_SIZE26] = { 0 };
++			put32(limits, 0x0, SWEET_SURFACE_ROW_ALIGN - 1);
++			put32(limits, 0x4, SWEET_SURFACE_ROW_ALIGN - 1);
++			put64(limits, 0x8, (uint64_t)SWEET_SURFACE_MAX_DIM * 16);
++			put64(limits, 0x10, SWEET_SURFACE_MAX_DIM);
++			put64(limits, 0x18, SWEET_SURFACE_MAX_DIM);
++			limits[0x22] = 1;
++			return sweet_struct_out(args, limits, sizeof(limits));
++		}
+ 		uint8_t limits[0x18] = { 0 };
+ 		put32(limits, 0x0, SWEET_SURFACE_ROW_ALIGN - 1);
+ 		put32(limits, 0x4, SWEET_SURFACE_ROW_ALIGN - 1);
+ 		limits[0x16] = 1;
+-		sweet_surf_log_once("sel", selector);
+ 		return sweet_struct_out(args, limits, sizeof(limits));
+ 	}
+ 	case kSweetSurfaceCreate:

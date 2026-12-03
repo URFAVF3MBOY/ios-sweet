@@ -1,0 +1,125 @@
+0060: GPU busy time per submission (boot-arg sweetgputime=1).
+
+RedwoodGPU's 5-second line always said "the GPU worked 0 us": redwood_gpu_worked() was never ported to the K1b ring
+(sweet_gpu.c). With sweetgputime=1 each submission now writes the GPU's always-on counter when the CP reaches it
+(CP_REG_TO_MEM of CP_ALWAYS_ON_COUNTER) and when it is done (CP_EVENT_WRITE RB_DONE_TS with the timestamp bit), into
+64 slots of the scratch page; busy = end - max(start, previous end). Needed to tell whether the UI waits on the GPU
+(swiping at 16-20 fps with backboardd and SpringBoard each well under a core). Off by default.
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 1212c89..262d497 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -903,7 +903,23 @@ uint32_t gpu_va = 1;	/* (HackiOS boot-args) 0170: 1, so RedwoodGPU's "addresses:
+ uint32_t gpu_log;
+ static int k1b_on;
+ static uint32_t k1b_fence;
+-static uint32_t k1b_ring[2 + 4 + 4 * 128 + 8];
++static uint32_t k1b_ring[2 + 4 + 4 * 128 + 8 + 9];
++
++/*
++ * 0060: GPU busy time per submission (boot-arg sweetgputime=1; redwood_gpu_worked, RedwoodGPU's 5-second line). Each
++ * submission writes the always-on counter (19.2 MHz) to a slot of the scratch page when the CP reaches it (CP_REG_TO_MEM)
++ * and again when its work is done (CP_EVENT_WRITE RB_DONE_TS with the timestamp bit), as Mesa's timestamp queries do.
++ * Busy = end - max(start, previous end). Slots: 64 x {start, end} at scratch +0x400.
++ */
++#define CP_OP_REG_TO_MEM	0x3eU
++#define EV_RB_DONE_TS		0x16U
++#define A6XX_CP_ALWAYS_ON_COUNTER	0x0980U
++#define K1B_TIME_OFF		0x400U
++#define K1B_TIME_SLOTS		64U
++static int k1b_time_on = -1;
++static uint32_t k1b_time_read;          /* next fence whose slot is not yet counted */
++static uint64_t k1b_time_prev_end, k1b_time_total;
++static uint32_t k1b_time_count, k1b_time_by[7];
+ 
+ bool redwood_gpu_ready(void);
+ bool redwood_gpu_parameter(uint32_t which, uint64_t *value);
+@@ -1033,6 +1049,18 @@ uint32_t redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, ui
+ 	}
+ 	k1b_ring[n++] = cp_type7(CP_OP_EVENT_WRITE, 1); k1b_ring[n++] = EV_CCU_INV_DEPTH;
+ 	k1b_ring[n++] = cp_type7(CP_OP_EVENT_WRITE, 1); k1b_ring[n++] = EV_CCU_INV_COLOR;
++	if (k1b_time_on < 0) {
++		uint32_t t = 0;
++		(void)PE_parse_boot_argn("sweetgputime", &t, sizeof(t));
++		k1b_time_on = t != 0;
++	}
++	uint32_t slot_va = GPU_VA_SCR + K1B_TIME_OFF + 16U * ((k1b_fence + 1U) % K1B_TIME_SLOTS);
++	if (k1b_time_on) {
++		k1b_ring[n++] = cp_type7(CP_OP_REG_TO_MEM, 3);
++		k1b_ring[n++] = A6XX_CP_ALWAYS_ON_COUNTER | (2U << 18) | (1U << 30);
++		k1b_ring[n++] = slot_va;
++		k1b_ring[n++] = 0;
++	}
+ 	for (uint32_t i = 0; i < count; i++) {
+ 		k1b_ring[n++] = cp_type7(CP_OP_INDIRECT_BUFFER_PFE, 3);
+ 		k1b_ring[n++] = (uint32_t)addresses[i];
+@@ -1040,6 +1068,13 @@ uint32_t redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, ui
+ 		k1b_ring[n++] = words[i];
+ 	}
+ 	uint32_t next = k1b_fence + 1 ? k1b_fence + 1 : 1;
++	if (k1b_time_on) {
++		k1b_ring[n++] = cp_type7(CP_OP_EVENT_WRITE, 4);
++		k1b_ring[n++] = EV_RB_DONE_TS | (1U << 30);
++		k1b_ring[n++] = slot_va + 8U;
++		k1b_ring[n++] = 0;
++		k1b_ring[n++] = 0;
++	}
+ 	k1b_ring[n++] = cp_type7(CP_OP_EVENT_WRITE, 4);
+ 	k1b_ring[n++] = EV_CACHE_FLUSH_TS;
+ 	k1b_ring[n++] = GPU_VA_SCR + K1B_FENCE_OFF;
+@@ -1075,12 +1110,49 @@ uint32_t redwood_gpu_last(void)
+ 	return k1b_fence;
+ }
+ 
++/* 0060: the busy time of the submissions finished since the last call (needs sweetgputime=1), in us. */
+ void redwood_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
+ {
+-	*microseconds = 0;
+-	*submissions = 0;
+-	for (int i = 0; i < 7; i++)
+-		by[i] = 0;
++	static const uint32_t limits_us[6] = { 100, 250, 500, 1000, 2000, 4000 };
++	uint32_t done = *gva32(GPU_VA_SCR + K1B_FENCE_OFF);
++
++	if (k1b_time_on > 0) {
++		if (k1b_time_read == 0 || (int32_t)(done - k1b_time_read) >= (int32_t)K1B_TIME_SLOTS) {
++			/* first call, or more finished than there are slots (the 5-second line comes after ~80): the newest
++			 * K1B_TIME_SLOTS - 1 stand for all of them */
++			k1b_time_read = done - (K1B_TIME_SLOTS - 2);
++			k1b_time_prev_end = 0;
++		}
++		for (; (int32_t)(done - k1b_time_read) >= 0; k1b_time_read++) {
++			volatile uint64_t *slot = (volatile uint64_t *)gva32(GPU_VA_SCR + K1B_TIME_OFF +
++			    16U * (k1b_time_read % K1B_TIME_SLOTS));
++			uint64_t start = slot[0], end = slot[1];
++			if (start > k1b_time_prev_end) {
++				k1b_time_prev_end = start;
++			}
++			if (end <= k1b_time_prev_end || end - k1b_time_prev_end > 19200ULL * 1000) {
++				k1b_time_prev_end = end > k1b_time_prev_end ? end : k1b_time_prev_end;
++				continue;               /* (not written yet, or nonsense: not counted) */
++			}
++			uint64_t us = (end - k1b_time_prev_end) * 10 / 192;     /* 19.2 ticks a us */
++			k1b_time_prev_end = end;
++			k1b_time_total += us;
++			k1b_time_count++;
++			uint32_t b = 0;
++			while (b < 6 && us >= limits_us[b]) {
++				b++;
++			}
++			k1b_time_by[b]++;
++		}
++	}
++	*microseconds = k1b_time_total;
++	*submissions = k1b_time_count;
++	for (int i = 0; i < 7; i++) {
++		by[i] = k1b_time_by[i];
++		k1b_time_by[i] = 0;
++	}
++	k1b_time_total = 0;
++	k1b_time_count = 0;
+ }
+ 
+ /* a submission did not come back: what the core and its (own) SMMU context say */

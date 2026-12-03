@@ -1,0 +1,35 @@
+0058: the built-in AppleKeyStore reports "no passcode" (sls 3) so a PC can pair.
+
+iPhone mode on iOS 27: after "Trust" lockdownd prompted for the device passcode through LocalAuthentication, which
+failed without AppleCredentialManager ("ACMContextCreate failed: -5"), and pairing failed every time. The device
+state's sls field (MKBGetDeviceLockState) was 0, "passcode set, unlocked"; 3 means disabled, no passcode.
+(A first try changed the ss/lock-state bits to 0xa instead: wifid then saw "not unlocked since boot" and kept
+Wi-Fi off. Those stay 0x4.)
+
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index b444e10..74d0c26 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -143,6 +143,13 @@ sweet_aks_der_pair(uint8_t *p, const char *key, uint8_t value)
+  * 0 = unlocked), sb backoff, sfa failed attempts, sgs generation, sas
+  * assertions, sgpe grace period, srcd recovery countdown.
+  */
++/*
++ * 0058: sls is what MKBGetDeviceLockState returns: 0 unlocked, 1 locked, 2 locking, 3 disabled (no passcode). With 0
++ * MobileKeyBag reported "passcode set, unlocked", so after "Trust" iOS 27's lockdownd asked for the device passcode
++ * through LocalAuthentication, which needs AppleCredentialManager (absent: "ACMContextCreate failed: -5"), and refused
++ * every PC. 3 is the truth here. (ios-on-switch-lmao found the same: kits/qemu/KeyStoreProbe.cpp.) The lock state bits
++ * (ss, selector 7) stay 0x4: bit 2 is "unlocked since boot", which wifid needs to power Wi-Fi on.
++ */
+ static IOReturn
+ sweet_aks_device_state(IOExternalMethodArguments *args)
+ {
+@@ -150,7 +157,7 @@ sweet_aks_device_state(IOExternalMethodArguments *args)
+ 		const char *key;
+ 		uint8_t value;
+ 	} fields[] = {
+-		{ "ss", SWEET_AKS_LOCK_STATE }, { "sls", 0 }, { "sb", 0 }, { "sfa", 0 },
++		{ "ss", SWEET_AKS_LOCK_STATE }, { "sls", 3 }, { "sb", 0 }, { "sfa", 0 },
+ 		{ "sgs", 0 }, { "sas", 0 }, { "sgpe", 0 }, { "srcd", 0 },
+ 	};
+ 	uint8_t buf[128];

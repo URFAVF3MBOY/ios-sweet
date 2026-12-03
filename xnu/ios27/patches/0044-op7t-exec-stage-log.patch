@@ -1,0 +1,203 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 8428dab..d316b4e 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -515,6 +515,64 @@ sweet_exec_denied(const char *name)
+ 	}
+ 	return false;
+ }
++
++/*
++ * 0044: boot-arg sweetexecstage=WORD[,WORD...] (default: off): for an exec of a file whose name
++ * contains one of the words (words shorter than 4 characters ignored), print one line at each stage
++ * of the kernel exec/spawn path: "HOTDOGB XSTAGE <name>: <stage> <value>". The last line before a
++ * freeze names the stage it died in (no line after "spawn: woke new thread" = it hung in userland).
++ * After execargs_free() the image has no name any more: those stages reuse the last match.
++ */
++static void
++sweet_xstage(struct image_params *imgp, const char *stage, int val)
++{
++	static char list[128];
++	static int state;       /* 0 not parsed, 1 off, 2 on */
++	static char last[48];
++	static bool last_on;
++
++	if (state == 0) {
++		list[0] = '\0';
++		(void)PE_parse_boot_argn("sweetexecstage", list, sizeof(list));
++		state = (list[0] != '\0' && list[0] != '-') ? 2 : 1;
++	}
++	if (state != 2 || imgp == NULL) {
++		return;
++	}
++	if (imgp->ip_strings != NULL) {
++		const char *base = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++
++		for (const char *c = base; *c; c++) {
++			if (*c == '/') {
++				base = c + 1;
++			}
++		}
++		last_on = false;
++		for (const char *w = list; *w;) {
++			size_t n = 0;
++			while (w[n] && w[n] != ',') {
++				n++;
++			}
++			char word[64];
++			if (n >= 4 && n < sizeof(word)) {
++				memcpy(word, w, n);
++				word[n] = '\0';
++				if (strnstr(base, word, strlen(base) + 1) != NULL) {
++					last_on = true;
++					strlcpy(last, base, sizeof(last));
++					break;
++				}
++			}
++			w += n + (w[n] == ',');
++		}
++	}
++	if (last_on) {
++		printf("HOTDOGB XSTAGE %s: %s %d\n", last, stage, val);
++	}
++}
++#define SWEET_XSTAGE(imgp, stage, val) sweet_xstage((imgp), (stage), (int)(val))
++#else
++#define SWEET_XSTAGE(imgp, stage, val) ((void)0)
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+ 
+ /*
+@@ -2118,7 +2176,9 @@ grade:
+ 	/*
+ 	 * Actually load the image file we previously decided to load.
+ 	 */
++	SWEET_XSTAGE(imgp, "load_machfile enter", 0);
+ 	lret = load_machfile(imgp, mach_header, thread, &map, &load_result);
++	SWEET_XSTAGE(imgp, "load_machfile done lret", lret);
+ 	if (lret != LOAD_SUCCESS) {
+ 		error = load_return_to_errno(lret);
+ 
+@@ -2364,6 +2424,7 @@ grade:
+ 	}
+ #endif /* XNU_TARGET_OS_OSX */
+ 
++	SWEET_XSTAGE(imgp, "vm_map_exec enter", 0);
+ 	error = vm_map_exec(map, task, load_result.is_64bit_addr,
+ 	    (void *)p->p_fd.fd_rdir, cputype, cpu_subtype, reslide,
+ 	    (imgp->ip_flags & IMGPF_DRIVER) != 0,
+@@ -2385,6 +2446,7 @@ grade:
+ 		goto badtoolate;
+ 	}
+ 
++	SWEET_XSTAGE(imgp, "vm_map_exec done", error);
+ 	/*
+ 	 * Close file descriptors which specify close-on-exec.
+ 	 */
+@@ -2394,7 +2456,9 @@ grade:
+ 	/*
+ 	 * deal with set[ug]id.
+ 	 */
++	SWEET_XSTAGE(imgp, "fdt_exec done, exec_handle_sugid enter", 0);
+ 	error = exec_handle_sugid(imgp);
++	SWEET_XSTAGE(imgp, "exec_handle_sugid done", error);
+ 	if (error) {
+ 		KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
+ 		    proc_getpid(p), OS_REASON_EXEC, EXEC_EXIT_REASON_SUGID_FAILURE, 0, 0);
+@@ -2563,7 +2627,9 @@ grade:
+ 		 * space.
+ 		 */
+ 		ap = p->user_stack;
++		SWEET_XSTAGE(imgp, "exec_copyout_strings enter", 0);
+ 		error = exec_copyout_strings(imgp, &ap);
++		SWEET_XSTAGE(imgp, "exec_copyout_strings done", error);
+ 		if (error) {
+ 			vm_map_switch_back(switch_ctx);
+ 
+@@ -2604,6 +2670,7 @@ grade:
+ 		}
+ 		error = task_set_dyld_info(task, load_result.all_image_info_addr,
+ 		    load_result.all_image_info_size, false);
++		SWEET_XSTAGE(imgp, "task_set_dyld_info done", error);
+ 		if (error) {
+ 			vm_map_switch_back(switch_ctx);
+ 
+@@ -3090,6 +3157,7 @@ again:
+ 		}
+ 	}
+ #endif
++	SWEET_XSTAGE(imgp, "exec_check_permissions done", error);
+ 	if (error) {
+ 		goto bad;
+ 	}
+@@ -3120,7 +3188,9 @@ encapsulated_binary:
+ 	}
+ 	error = -1;
+ 	for (i = 0; error == -1 && execsw[i].ex_imgact != NULL; i++) {
++		SWEET_XSTAGE(imgp, "imgact enter", i);
+ 		error = (*execsw[i].ex_imgact)(imgp);
++		SWEET_XSTAGE(imgp, "imgact returned", error);
+ 
+ 		switch (error) {
+ 		/* case -1: not claimed: continue */
+@@ -5136,6 +5206,7 @@ do_fork1:
+ 	 * as 0 and pretends the call succeeded.
+ 	 */
+ 	error = exec_activate_image(imgp);
++	SWEET_XSTAGE(imgp, "spawn: exec_activate_image returned", error);
+ #if defined(HAS_APPLE_PAC)
+ 	const uint8_t disable_user_jop = imgp->ip_flags & IMGPF_NOJOP ? TRUE : FALSE;
+ 	ml_task_set_jop_pid_from_shared_region(new_task, disable_user_jop);
+@@ -5319,6 +5390,7 @@ bad:
+ 			;
+ 		}
+ 		exec_resettextvp(p, imgp);
++		SWEET_XSTAGE(imgp, "spawn: exec_resettextvp done", 0);
+ 
+ 		vm_map_setup(get_task_map(new_task), new_task);
+ 
+@@ -5525,7 +5597,9 @@ bad:
+ #endif /* CONFIG_ARCADE */
+ 
+ 	if (error == 0) {
++		SWEET_XSTAGE(imgp, "spawn: bank/jit/entitlement setup done", 0);
+ 		proc_apply_jit_and_vm_policies(imgp, p, new_task);
++		SWEET_XSTAGE(imgp, "spawn: proc_apply_jit_and_vm_policies done", 0);
+ 	}
+ 
+ 	/* Clear the initial wait on the thread before handling spawn policy */
+@@ -5547,6 +5621,7 @@ bad:
+ 
+ 		error = exec_handle_spawnattr_policy(p, imgp->ip_new_thread, psa->psa_apptype, psa->psa_qos_clamp,
+ 		    psa->psa_darwin_role, &port_actions);
++		SWEET_XSTAGE(imgp, "spawn: exec_handle_spawnattr_policy done", error);
+ 	}
+ 
+ 	/* Transfer the turnstile watchport boost to new task if in exec */
+@@ -5592,6 +5667,7 @@ bad:
+ 		/* Apply the main thread qos */
+ 		thread_t main_thread = imgp->ip_new_thread;
+ 		task_set_main_thread_qos(new_task, main_thread);
++		SWEET_XSTAGE(imgp, "spawn: task_set_main_thread_qos done", 0);
+ 	}
+ 
+ 	/*
+@@ -5609,7 +5685,9 @@ bad:
+ 	 * fire.
+ 	 */
+ 	if (error == 0) {
++		SWEET_XSTAGE(imgp, "spawn: process_signature enter", 0);
+ 		error = process_signature(p, imgp);
++		SWEET_XSTAGE(imgp, "spawn: process_signature done", error);
+ 
+ 		/*
+ 		 * Pay for our earlier safety; deliver the delayed signals from
+@@ -5809,7 +5887,9 @@ bad:
+ 			clearwait_flags |= TCRW_CLEAR_EXEC_COMPLETE;
+ 		}
+ 		/* wake up the new thread */
++		SWEET_XSTAGE(imgp, "spawn: waking new thread", error);
+ 		task_clear_return_wait(get_threadtask(imgp->ip_new_thread), clearwait_flags);
++		SWEET_XSTAGE(imgp, "spawn: woke new thread", error);
+ 		thread_deallocate(imgp->ip_new_thread);
+ 		imgp->ip_new_thread = NULL;
+ 	}

@@ -1,0 +1,59 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 2951d85..f89a4ac 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -177,6 +177,54 @@ unix_syscall(
+ 	}
+ #endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * 0045: boot-arg sweetsysall=NAME[,NAME...] (default off) logs EVERY BSD syscall, before it runs, of processes
++	 * whose name contains one of the NAMEs (words under 4 characters ignored): "SYSALL name[pid] sc N a0 a1 a2 'str0'".
++	 * Logged on entry, so a call that never returns is the last line. First 30000 calls. 0020's sweetsystrace= shows
++	 * only failing calls; the freeze needs the last successful one.
++	 */
++	{
++		static char sa_list[64];
++		static int sa_state;            /* 0 unparsed, 1 off, 2 on */
++		static unsigned sa_count;
++
++		if (__improbable(sa_state == 0)) {
++			sa_list[0] = '\0';
++			(void)PE_parse_boot_argn("sweetsysall", sa_list, sizeof(sa_list));
++			sa_state = (sa_list[0] != '\0' && sa_list[0] != '-') ? 2 : 1;
++		}
++		if (__improbable(sa_state == 2 && sa_count < 30000)) {
++			bool sa_match = false;
++
++			for (const char *w = sa_list; *w && !sa_match;) {
++				size_t len = 0;
++				while (w[len] && w[len] != ',') {
++					len++;
++				}
++				char word[MAXCOMLEN + 1];
++				if (len >= 4 && len < sizeof(word)) {
++					memcpy(word, w, len);
++					word[len] = 0;
++					sa_match = strnstr(proc->p_comm, word, sizeof(proc->p_comm)) != NULL;
++				}
++				w += len + (w[len] == ',');
++			}
++			if (sa_match) {
++				char s0[96] = "";
++				size_t n;
++				uint64_t a0 = uthread->uu_arg[0];
++
++				if (a0 > 0x100000000ULL && a0 < 0x8000000000ULL && copyinstr((user_addr_t)a0, s0, sizeof(s0), &n) != 0) {
++					s0[0] = 0;
++				}
++				sa_count++;
++				printf("SYSALL %s[%d] sc %d a0 %#llx a1 %#llx a2 %#llx '%s'\n", proc->p_comm, pid, code, a0,
++				    (unsigned long long)uthread->uu_arg[1], (unsigned long long)uthread->uu_arg[2], s0);
++			}
++		}
++	}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);

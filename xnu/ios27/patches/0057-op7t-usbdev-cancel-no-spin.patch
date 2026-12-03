@@ -1,0 +1,38 @@
+0057: iPhone-mode USB survives a replug: cancelling a data endpoint no longer spins.
+
+Boot 30a on b56 (0056 logs): after the cable came back the host's bus reset reached port_reset, the mux's 10 queued
+reads were aborted, and then nothing: no "bus reset" line, no further event, Windows code 43. data_cancel completed
+requests with "while (count) finish()", and AppleUSBDeviceMux queues a new read from the completion of an aborted
+one, so the loop never ended (inside the work loop's gate). It now takes the queued requests out first and completes
+only those, like ep0_cancel.
+
+diff --git a/iokit/Kernel/arm/SweetUSBDevice.cpp b/iokit/Kernel/arm/SweetUSBDevice.cpp
+index 15d01ff..d52adfa 100644
+--- a/iokit/Kernel/arm/SweetUSBDevice.cpp
++++ b/iokit/Kernel/arm/SweetUSBDevice.cpp
+@@ -593,11 +593,22 @@ data_cancel(unsigned ep, IOReturn status)
+ 		buf_complete(p->q[p->head]);
+ 	}
+ 	p->prepared = false;
+-	while (p->count) {
+-		void *req = p->q[p->head];
++	/*
++	 * 0057: take the queue first, then complete. AppleUSBDeviceMux queues a new read from its completion of an
++	 * aborted one, so "while (count) finish()" never ended: the first bus reset after the cable came back (with the
++	 * mux's reads queued) spun here inside the work loop's gate, no event was handled again, and Windows got no answer
++	 * to its descriptor request (code 43, boot 30a on b56). Requests queued meanwhile stay queued for the next
++	 * configuration, as ep0_cancel already does.
++	 */
++	void *pending[QDEPTH];
++	unsigned n = 0;
++	while (p->count && n < QDEPTH) {
++		pending[n++] = p->q[p->head];
+ 		p->head = (p->head + 1) % QDEPTH;
+ 		p->count--;
+-		finish(req, status, 0);
++	}
++	for (unsigned i = 0; i < n; i++) {
++		finish(pending[i], status, 0);
+ 	}
+ }
+ 

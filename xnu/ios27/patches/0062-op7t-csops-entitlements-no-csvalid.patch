@@ -1,0 +1,48 @@
+0062: read a process's entitlements even after it lost CS_VALID.
+
+csops(CS_OPS_ENTITLEMENTS_BLOB / CS_OPS_DER_ENTITLEMENTS_BLOB) refuses with EINVAL when the target process has
+neither CS_VALID nor CS_DEBUGGED. On this port a process loses CS_VALID whenever it faults a page whose hash does not
+match the lowered (arm64e->arm64) on-disk binary, or when it runs with an injected dylib (sweetinject) - the kernel
+tolerates the page and clears CS_VALID instead of killing. The entitlements themselves are intact in the cs_blob, but
+that EINVAL makes SecTask hand accountsd an empty entitlement set, so accountsd denies account operations
+("The application is not permitted to access IDMS accounts", com.apple.accounts code 7) and Apple-ID sign-in cannot
+save the account. Return the entitlements regardless of CS_VALID; a missing blob is still caught right below (EBADEXEC).
+
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+index dfb3a45..05ebab9 100644
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3907,11 +3907,11 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		struct cs_blob* blob;
+ 
+ 		proc_lock(pt);
+-		if ((proc_getcsflags(pt) & (CS_VALID | CS_DEBUGGED)) == 0) {
+-			proc_unlock(pt);
+-			error = EINVAL;
+-			goto out;
+-		}
++		/* 0062: this port clears CS_VALID from any process that faults a page whose hash does not
++		 * match the lowered (arm64e->arm64) on-disk binary, and from processes carrying an injected
++		 * dylib (e.g. akd with the anisette bridge). The entitlements blob is still present and
++		 * correct, so reading it must not be gated on CS_VALID -- otherwise accountsd/SecTask read no
++		 * entitlements and deny (akd: "not permitted to access IDMS accounts"). */
+ 		blob = csproc_get_blob(pt);
+ 		proc_unlock(pt);
+ 
+@@ -3942,11 +3942,11 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		struct cs_blob* blob;
+ 
+ 		proc_lock(pt);
+-		if ((proc_getcsflags(pt) & (CS_VALID | CS_DEBUGGED)) == 0) {
+-			proc_unlock(pt);
+-			error = EINVAL;
+-			goto out;
+-		}
++		/* 0062: this port clears CS_VALID from any process that faults a page whose hash does not
++		 * match the lowered (arm64e->arm64) on-disk binary, and from processes carrying an injected
++		 * dylib (e.g. akd with the anisette bridge). The entitlements blob is still present and
++		 * correct, so reading it must not be gated on CS_VALID -- otherwise accountsd/SecTask read no
++		 * entitlements and deny (akd: "not permitted to access IDMS accounts"). */
+ 		blob = csproc_get_blob(pt);
+ 		proc_unlock(pt);
+ 

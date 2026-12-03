@@ -1,0 +1,119 @@
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index 132038d..0eb5e02 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -22,6 +22,9 @@ public:
+ 
+ OSDefineMetaClassAndStructors(SweetPlatformExpert, IODTPlatformExpert);
+ 
++/* OP7T: pets the APSS watchdog when the shim armed it (sweetwdt=N); see SweetSocWatchdog.cpp. */
++extern "C" void sweet_soc_wdt_start(void);
++
+ bool
+ SweetPlatformExpert::start(IOService *provider)
+ {
+@@ -29,6 +32,7 @@ SweetPlatformExpert::start(IOService *provider)
+ 	if (!IODTPlatformExpert::start(provider)) {
+ 		return false;
+ 	}
++	sweet_soc_wdt_start();
+ 	registerService();
+ 	IOLog("HOTDOGB: platform expert registered\n");
+ 	return true;
+diff --git a/iokit/Kernel/arm/SweetSocWatchdog.cpp b/iokit/Kernel/arm/SweetSocWatchdog.cpp
+new file mode 100644
+index 0000000..fc2622a
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetSocWatchdog.cpp
+@@ -0,0 +1,82 @@
++/*
++ * OP7T: pet the APSS watchdog that the shim armed (boot-arg sweetwdt=N).
++ * If XNU hangs, the pets stop and the SoC resets instead of freezing forever.
++ * Armed by the shim, or here in the kernel when the shim did not. Nothing happens without sweetwdt=N,
++ * so normal boots are unchanged.
++ *
++ * Boot-args:
++ *   sweetwdt=N      read by the shim: arm with an N s bite (N >= 10)
++ *   sweetwdtstop=S  XNU stops petting after S s: a bounded TEST that the reset path
++ *                   works on a healthy boot (expect a reset about N s after the stop)
++ *
++ * Started from SweetPlatformExpert::start() via sweet_soc_wdt_start().
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define SWEET_WDT_PA    0x17c10000
++#define SWEET_WDT_RST   0x04
++#define SWEET_WDT_EN    0x08
++#define SWEET_WDT_STS   0x0c
++#define SWEET_WDT_BARK  0x10
++#define SWEET_WDT_BITE  0x14
++#define SWEET_WDT_HZ    32765   /* sleep clock, assumed (IOS-26-Hot uses the same), unverified */
++#define SWEET_WDT_PET_S 3
++
++static void
++sweet_soc_wdt_thread(void *arg)
++{
++	volatile uint32_t *wdt = (volatile uint32_t *)arg;
++	uint32_t stop_s = 0;
++	PE_parse_boot_argn("sweetwdtstop", &stop_s, sizeof(stop_s));
++	for (uint32_t t = 0; stop_s == 0 || t < stop_s; t += SWEET_WDT_PET_S) {
++		wdt[SWEET_WDT_RST / 4] = 1;
++		IOSleep(SWEET_WDT_PET_S * 1000);
++	}
++	IOLog("HOTDOGB WDT: sweetwdtstop=%u reached, no more pets, reset follows\n", stop_s);
++	for (;;) {
++		IOSleep(1000000);
++	}
++}
++
++extern "C" void
++sweet_soc_wdt_start(void)
++{
++	volatile uint32_t *wdt = (volatile uint32_t *)ml_io_map(SWEET_WDT_PA, 0x1000);
++	if (wdt == NULL) {
++		IOLog("HOTDOGB WDT: mapping failed\n");
++		return;
++	}
++	if (!(wdt[SWEET_WDT_EN / 4] & 1)) {
++		/* The shim did not arm it: arm it here when sweetwdt=N (N >= 10) is set. */
++		uint32_t bite_s = 0;
++		PE_parse_boot_argn("sweetwdt", &bite_s, sizeof(bite_s));
++		if (bite_s < 10) {
++			IOLog("HOTDOGB WDT: not armed and no sweetwdt>=10, leaving it alone\n");
++			return;
++		}
++		wdt[SWEET_WDT_EN / 4] = 0;
++		wdt[SWEET_WDT_BARK / 4] = (bite_s - 2) * SWEET_WDT_HZ;
++		wdt[SWEET_WDT_BITE / 4] = bite_s * SWEET_WDT_HZ;
++		wdt[SWEET_WDT_RST / 4] = 1;
++		wdt[SWEET_WDT_EN / 4] = 1;
++		IOLog("HOTDOGB WDT: armed by the kernel, bite %u s: en=0x%x sts=0x%x bark=0x%x bite=0x%x\n",
++		    bite_s, wdt[SWEET_WDT_EN / 4], wdt[SWEET_WDT_STS / 4], wdt[SWEET_WDT_BARK / 4], wdt[SWEET_WDT_BITE / 4]);
++		if (!(wdt[SWEET_WDT_EN / 4] & 1)) {
++			IOLog("HOTDOGB WDT: the enable write did not stick (register blocked?), no petting\n");
++			return;
++		}
++	} else {
++		IOLog("HOTDOGB WDT: already armed by the shim: bark=0x%x bite=0x%x\n",
++		    wdt[SWEET_WDT_BARK / 4], wdt[SWEET_WDT_BITE / 4]);
++	}
++	wdt[SWEET_WDT_RST / 4] = 1;
++	IOCreateThread(sweet_soc_wdt_thread, (void *)wdt);
++	IOLog("HOTDOGB WDT: petting every %d s\n", SWEET_WDT_PET_S);
++}
++#endif /* SWEET */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 5f61218..3b0599d 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -28,3 +28,4 @@ iokit/Kernel/arm/SweetDrop.cpp                                   optional iokitc
+ iokit/Kernel/arm/SweetBacklight.cpp                              optional iokitcpp
+ iokit/Kernel/arm/SweetUSBDevice.cpp                              optional iokitcpp
+ iokit/Kernel/arm/SweetDisk.cpp                                   optional iokitcpp
++iokit/Kernel/arm/SweetSocWatchdog.cpp                            optional iokitcpp

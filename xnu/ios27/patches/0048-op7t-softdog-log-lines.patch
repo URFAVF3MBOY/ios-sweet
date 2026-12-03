@@ -1,0 +1,86 @@
+0048: the soft watchdog writes its findings into the log ring before it panics.
+
+Boot 29x (sweetwdt=30 sweetsoftdog=10 sweetwdtstop=60, no app opened): the pet thread stopped at 60 s, the system
+kept running (home screen, daemons starting), and the soft watchdog never fired: no "SWEET softdog" text, only the
+APSS bite. So "no softdog text" after an app-launch freeze does not prove that every CPU stopped ticking.
+- SweetSocWatchdog.cpp: lock-free lines into the console log ring (sweet_log_append): "HOTDOGB SOFTDOG: tick hook on
+  cpuN" once per CPU, a warning at half the limit, and the full CPU/PC report right before panic(), so it is in the
+  disk log even when the panic itself never gets out.
+
+--- a/iokit/Kernel/arm/SweetSocWatchdog.cpp
++++ b/iokit/Kernel/arm/SweetSocWatchdog.cpp
+@@ -11,6 +11,7 @@
+  *
+  * Started from SweetPlatformExpert::start() via sweet_soc_wdt_start().
+  */
++#include <stdarg.h>
+ #include <pexpert/arm64/board_config.h>
+ 
+ #if defined(SWEET)
+@@ -68,6 +69,38 @@
+ 	sweet_sd_last = mach_absolute_time();
+ }
+ 
++/*
++ * 0048: lines straight into the console log ring (bsd/dev/sweet_ufs.c, lock-free, safe here). Boot 29x: with
++ * sweetwdtstop=60 the pet thread stopped, the system kept running, and the soft watchdog never fired: no text, only
++ * the APSS bite. These lines tell "the tick hook never runs" from "it runs but panic() hangs", and keep the CPU report
++ * in the log even when the panic that follows never gets out.
++ */
++extern "C" void sweet_log_append(const char *c, int size);
++
++static void
++sweet_softdog_note(const char *fmt, ...) __printflike(1, 2);
++
++static void
++sweet_softdog_note(const char *fmt, ...)
++{
++	char line[480];
++	va_list ap;
++	va_start(ap, fmt);
++	int n = vsnprintf(line, sizeof(line) - 1, fmt, ap);
++	va_end(ap);
++	if (n < 0) {
++		return;
++	}
++	if (n > (int)sizeof(line) - 2) {
++		n = (int)sizeof(line) - 2;
++	}
++	line[n++] = '\n';
++	sweet_log_append(line, n);
++}
++
++static volatile uint32_t sweet_sd_seen;                 /* CPUs whose tick reached the hook */
++static volatile uint32_t sweet_sd_warned;
++
+ /* Timer interrupt context, interrupts masked: no allocation, no locks, no printf. */
+ extern "C" void
+ sweet_softdog_tick(unsigned cpu, uint64_t pc)
+@@ -76,8 +109,19 @@
+ 	if (cpu < SWEET_SD_NCPU) {
+ 		sweet_sd_tick_pc[cpu] = pc;
+ 		sweet_sd_tick_at[cpu] = now;
++		uint32_t bit = 1u << cpu;
++		if (!(__atomic_fetch_or(&sweet_sd_seen, bit, __ATOMIC_RELAXED) & bit)) {
++			sweet_softdog_note("HOTDOGB SOFTDOG: tick hook on cpu%u (armed %u s)", cpu, sweet_sd_secs);
++		}
+ 	}
+ 	uint64_t last = sweet_sd_last;
++	if (last != 0 && now - last >= sweet_sd_limit / 2 &&
++	    !__atomic_exchange_n(&sweet_sd_warned, 1, __ATOMIC_RELAXED)) {
++		uint64_t half_ns = 0;
++		absolutetime_to_nanoseconds(now - last, &half_ns);
++		sweet_softdog_note("HOTDOGB SOFTDOG: pet thread silent %llu ms, half the limit (cpu%u pc 0x%llx)",
++		    half_ns / 1000000, cpu, pc);
++	}
+ 	if (last == 0 || now - last < sweet_sd_limit) {
+ 		return;
+ 	}
+@@ -98,6 +142,7 @@
+ 		absolutetime_to_nanoseconds(now - at, &age_ns);
+ 		n += snprintf(msg + n, sizeof(msg) - n, " c%u pc 0x%llx -%llums", c, sweet_sd_tick_pc[c], age_ns / 1000000);
+ 	}
++	sweet_softdog_note("HOTDOGB SOFTDOG: %s", msg);       /* 0048: in the log even if panic() never gets out */
+ 	panic("%s", msg);
+ }
+ 

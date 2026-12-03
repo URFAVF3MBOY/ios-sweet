@@ -1,0 +1,64 @@
+0061: kern.sweetlog, the kernel console log read live.
+
+iOS 27 here has no dmesg; the kernel's own lines (GPU and fps statistics, crashes, kills) were only readable from the
+disk copy of the log ring, from a recovery. kern.sweetlog (root only) answers the newest part of the ring, up to
+512 KiB: sysctl -b kern.sweetlog.
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 1f54b53..cf0d5af 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -39,6 +39,9 @@
+ #include <pexpert/device_tree.h>
+ #include <libkern/libkern.h>
+ #include <machine/atomic.h>
++#include <sys/sysctl.h>
++#include <sys/kauth.h>
++#include <kern/kalloc.h>
+ extern void sweet_disk0_publish(uint64_t bytes, uint32_t block);       /* iokit/Kernel/arm/SweetDisk.cpp (0219) */
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -853,6 +856,43 @@ sweet_log_position(void)
+ 	return os_atomic_load(&sweet_log_total, relaxed);
+ }
+ 
++/*
++ * 0061: kern.sweetlog: the newest part of the console log ring, live, for root (sysctl -b kern.sweetlog). iOS 27 here
++ * has no dmesg, so the kernel's own lines (GPU, fps, crashes, kills) were only readable from the disk copy in a
++ * recovery. Answers at most 512 KiB, or the caller's buffer if smaller; the end is always the newest byte.
++ */
++#define SWEET_LOG_SYSCTL_MAX    (512u << 10)
++
++static int
++sysctl_sweetlog SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
++	uint64_t have = MIN(total, (uint64_t)SWEET_LOG_SIZE);
++	uint32_t n = (uint32_t)MIN(have, (uint64_t)SWEET_LOG_SYSCTL_MAX);
++	if (req->oldptr == USER_ADDR_NULL) {
++		return SYSCTL_OUT(req, NULL, n);
++	}
++	if (req->oldlen < n) {
++		n = (uint32_t)req->oldlen;
++	}
++	char *buf = kalloc_data(n, Z_WAITOK);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	uint64_t pos = total - n;
++	uint32_t got = sweet_log_copy(&pos, buf, n);
++	int error = SYSCTL_OUT(req, buf, got);
++	kfree_data(buf, n);
++	return error;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweetlog, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sweetlog, "S",
++    "the newest part of the kernel console log ring (0061)");
++
+ struct sweet_log_header {
+ 	char magic[8];
+ 	uint32_t version, size;

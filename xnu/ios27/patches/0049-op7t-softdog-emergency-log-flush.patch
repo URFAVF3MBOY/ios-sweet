@@ -1,0 +1,227 @@
+0049: the soft watchdog writes the log to the disk itself before it panics.
+
+Boot 29x on b48 (sweetwdt=30 sweetsoftdog=10 sweetwdtstop=60): the tick hook runs on all 8 CPUs and the half-limit
+line ("pet thread silent 5000 ms") is in the disk log, but the report line written right before panic() is not, the
+screen stayed frozen without a panic text, and the APSS bite reset the phone. panic() stops the flush thread, so
+whatever reaches the ring after that is lost.
+- sweet_ufs.c: sweet_log_emergency_flush(), callable with interrupts masked: writes the unflushed ring and the header
+  through UTP request slot 1 with its own descriptor and 256 KiB of its own DMA memory (allocated in sweet_log_start),
+  polled, no mutex, so it does not disturb a slot-0 command another CPU may have in flight. Flush sequence numbers are
+  shared with the flush thread.
+- SweetSocWatchdog.cpp: report line, emergency flush, then panic (the flush result is in the panic string).
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 58971c1..2d4e925 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -797,6 +797,14 @@ sweet_ufs_init(void)
+ static char sweet_log_ring[SWEET_LOG_SIZE];
+ static uint64_t _Atomic sweet_log_total;
+ static int sweet_log_chan;
++/* 0049: shared with the emergency flush below the flush thread */
++static uint64_t _Atomic sweet_log_flushed;
++static uint64_t _Atomic sweet_log_seq;
++#define SWEET_EM_DATA           0x1000          /* slot 1 UCD at 0, its data after it */
++#define SWEET_EM_BOUNCE         (256u << 10)
++#define SWEET_EM_SIZE           (SWEET_EM_DATA + SWEET_EM_BOUNCE)
++static vm_offset_t sweet_em;
++static uint64_t sweet_em_pa;
+ static uint32_t sweet_log_secs = SWEET_LOG_SECS;
+ static uint32_t sweet_log_ms;	/* boot-arg ufslogms=N (20..60000): flush every N ms instead of ufslogsecs */
+ 
+@@ -855,7 +863,7 @@ static void
+ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	uint64_t base = su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
+-	uint64_t flushed = 0, seq = 0;
++	uint64_t flushed = 0;
+ 	void *bounce = (void *)(su.dma + DMA_BOUNCE);
+ 
+ 	printf("HOTDOGB LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
+@@ -884,7 +892,8 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 		if (!error) {
+ 			struct sweet_log_header h = {
+ 				.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
+-				.version = 1, .size = SWEET_LOG_SIZE, .total = total, .seq = ++seq,
++				.version = 1, .size = SWEET_LOG_SIZE, .total = total,
++				.seq = os_atomic_inc(&sweet_log_seq, relaxed),
+ 			};
+ 			bzero(bounce, UFS_BLOCK);
+ 			memcpy(bounce, &h, sizeof(h));
+@@ -899,9 +908,128 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 			return;
+ 		}
+ 		flushed = total;
++		os_atomic_store(&sweet_log_flushed, total, relaxed);
+ 	}
+ }
+ 
++/*
++ * 0049: emergency flush, any context (interrupts masked, another CPU maybe holding sweet_ufs_lock), once.
++ * Boot 29x on b48: the soft watchdog fired (its half-limit line is in the log) but the report line before its
++ * panic() never reached the disk: panic stops the flush thread above, and the panic screen stayed dark. This writes
++ * the unflushed part of the ring through UTP slot 1 with its own descriptor and bounce memory, so it never touches
++ * slot 0, the shared bounce buffer or the mutex of a command that may be in flight on another CPU. Polled, 2 s per
++ * command at most. Returns 0 or an errno.
++ */
++static int
++ufs_em_command(uint64_t lba, uint32_t count)
++{
++	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL) + 1;
++	struct ucd *ucd = (struct ucd *)sweet_em;
++	uint64_t ucd_pa = sweet_em_pa, data_pa = sweet_em_pa + SWEET_EM_DATA;
++	uint32_t len = count * UFS_BLOCK;
++
++	if (ufs_rd(REG_UTRLDBR) & 2) {
++		return EBUSY;
++	}
++	bzero(utrd, sizeof(*utrd));
++	bzero(ucd, sizeof(*ucd));
++	ucd->cmd[0] = 0x01;                     /* COMMAND UPIU */
++	ucd->cmd[1] = len ? 0x20 : 0x00;
++	ucd->cmd[2] = su.lun;
++	ucd->cmd[3] = (uint8_t)(su.tag + 0x80); /* far from the tags slot 0 uses */
++	ucd->cmd[12] = (uint8_t)(len >> 24);
++	ucd->cmd[13] = (uint8_t)(len >> 16);
++	ucd->cmd[14] = (uint8_t)(len >> 8);
++	ucd->cmd[15] = (uint8_t)len;
++	if (len) {
++		uint8_t cdb[10] = {
++			0x2a, 0,
++			(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
++			0, (uint8_t)(count >> 8), (uint8_t)count, 0
++		};
++		memcpy(&ucd->cmd[16], cdb, sizeof(cdb));
++		ucd->prdt[0].addr_lo = (uint32_t)data_pa;
++		ucd->prdt[0].addr_hi = (uint32_t)(data_pa >> 32);
++		ucd->prdt[0].dbc = len - 1;
++		utrd->prdt = (1024u / 4) << 16 | 1;
++	} else {
++		ucd->cmd[16] = 0x35;            /* SYNCHRONIZE CACHE(10), whole LUN */
++	}
++	utrd->dw0 = (1u << 28) | ((len ? 1u : 0u) << 25) | (1u << 24);
++	utrd->dw2 = 0x0f;
++	utrd->ucdba = (uint32_t)ucd_pa;
++	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
++	utrd->resp = (512u / 4) << 16 | (512u / 4);
++
++	flush_dcache64((addr64_t)(su.dma_pa + DMA_UTRL + sizeof(*utrd)), sizeof(*utrd), TRUE);
++	flush_dcache64((addr64_t)sweet_em_pa, SWEET_EM_DATA + len, TRUE);
++	__builtin_arm_dsb(0xf);
++
++	ufs_wr(REG_UTRLDBR, 2);
++	uint64_t deadline;
++	nanoseconds_to_absolutetime(2 * NSEC_PER_SEC, &deadline);
++	deadline += mach_absolute_time();
++	while (ufs_rd(REG_UTRLDBR) & 2) {
++		if (mach_absolute_time() > deadline) {
++			ufs_wr(REG_UTRLCLR, ~2u);
++			return ETIMEDOUT;
++		}
++	}
++	__builtin_arm_dsb(0xf);
++	flush_dcache64((addr64_t)(su.dma_pa + DMA_UTRL + sizeof(*utrd)), sizeof(*utrd), TRUE);
++	flush_dcache64((addr64_t)(ucd_pa + offsetof(struct ucd, resp)), sizeof(ucd->resp), TRUE);
++	if ((utrd->dw2 & 0xff) || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
++		return EIO;
++	}
++	return 0;
++}
++
++int sweet_log_emergency_flush(void);
++
++int
++sweet_log_emergency_flush(void)
++{
++	static uint32_t _Atomic once;
++
++	if (!sweet_em || !su.ready || !su.writable) {
++		return ENXIO;
++	}
++	if (os_atomic_xchg(&once, 1, relaxed)) {
++		return EALREADY;
++	}
++	uint64_t base = su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
++	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
++	uint64_t flushed = os_atomic_load(&sweet_log_flushed, relaxed);
++	uint64_t pos = total - flushed >= SWEET_LOG_SIZE ? total - SWEET_LOG_SIZE : flushed;
++	uint8_t *data = (uint8_t *)(sweet_em + SWEET_EM_DATA);
++	int error = 0;
++
++	while (pos < total && !error) {
++		uint32_t off = (uint32_t)(pos % SWEET_LOG_SIZE);
++		uint32_t blk = off / UFS_BLOCK;
++		uint64_t need = ((uint64_t)off % UFS_BLOCK + (total - pos) + UFS_BLOCK - 1) / UFS_BLOCK;
++		uint32_t n = (uint32_t)MIN(MIN(need, (uint64_t)(SWEET_LOG_SIZE / UFS_BLOCK - blk)),
++		    (uint64_t)(SWEET_EM_BOUNCE / UFS_BLOCK));
++		memcpy(data, sweet_log_ring + (uint64_t)blk * UFS_BLOCK, n * UFS_BLOCK);
++		error = ufs_em_command(base + 1 + blk, n);
++		pos += (uint64_t)(blk + n) * UFS_BLOCK - off;
++	}
++	if (!error) {
++		struct sweet_log_header h = {
++			.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
++			.version = 1, .size = SWEET_LOG_SIZE, .total = total,
++			.seq = os_atomic_inc(&sweet_log_seq, relaxed),
++		};
++		bzero(data, UFS_BLOCK);
++		memcpy(data, &h, sizeof(h));
++		error = ufs_em_command(base, 1);
++	}
++	if (!error) {
++		error = ufs_em_command(0, 0);
++	}
++	return error;
++}
++
+ static void
+ sweet_log_start(void)
+ {
+@@ -923,6 +1051,20 @@ sweet_log_start(void)
+ 	if (sweet_log_ms != 0) {
+ 		printf("HOTDOGB LOG: flushing every %u ms (ufslogms)\n", sweet_log_ms);
+ 	}
++	/* 0049: memory for the emergency flush (UTP slot 1; CAP[4:0] = request slots - 1) */
++	vm_offset_t em = 0;
++	if (kmem_alloc_contig(kernel_map, &em, SWEET_EM_SIZE, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)em);
++		uint64_t pa = ptoa_64(pn);
++		if (pn && (!((pa + SWEET_EM_SIZE - 1) >> 32) || (ufs_rd(REG_CAP) & CAP_64AS)) &&
++		    (ufs_rd(REG_CAP) & 0x1f) >= 1) {
++			sweet_em_pa = pa;
++			sweet_em = em;
++		} else {
++			printf("HOTDOGB LOG: no emergency flush (pa 0x%llx cap 0x%x)\n", pa, ufs_rd(REG_CAP));
++		}
++	}
+ 	if (kernel_thread_start(sweet_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetSocWatchdog.cpp b/iokit/Kernel/arm/SweetSocWatchdog.cpp
+index fd8b07c..7b84b91 100644
+--- a/iokit/Kernel/arm/SweetSocWatchdog.cpp
++++ b/iokit/Kernel/arm/SweetSocWatchdog.cpp
+@@ -98,7 +98,9 @@ sweet_softdog_note(const char *fmt, ...)
+ 	sweet_log_append(line, n);
+ }
+ 
+-static volatile uint32_t sweet_sd_seen;                 /* CPUs whose tick reached the hook */
++extern "C" int sweet_log_emergency_flush(void);       /* 0049, bsd/dev/sweet_ufs.c */
++
++static volatile uint32_t sweet_sd_seen;                /* CPUs whose tick reached the hook */
+ static volatile uint32_t sweet_sd_warned;
+ 
+ /* Timer interrupt context, interrupts masked: no allocation, no locks, no printf. */
+@@ -143,7 +145,10 @@ sweet_softdog_tick(unsigned cpu, uint64_t pc)
+ 		n += snprintf(msg + n, sizeof(msg) - n, " c%u pc 0x%llx -%llums", c, sweet_sd_tick_pc[c], age_ns / 1000000);
+ 	}
+ 	sweet_softdog_note("HOTDOGB SOFTDOG: %s", msg);       /* 0048: in the log even if panic() never gets out */
+-	panic("%s", msg);
++	/* 0049: the flush thread never runs again after this, so write the ring to the disk from here. */
++	sweet_softdog_note("HOTDOGB SOFTDOG: emergency log flush, then panic");
++	int flushed = sweet_log_emergency_flush();
++	panic("%s (log flush %d)", msg, flushed);
+ }
+ 
+ static void

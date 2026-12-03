@@ -1,0 +1,36 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 1cfd3cc..58971c1 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -798,6 +798,7 @@ static char sweet_log_ring[SWEET_LOG_SIZE];
+ static uint64_t _Atomic sweet_log_total;
+ static int sweet_log_chan;
+ static uint32_t sweet_log_secs = SWEET_LOG_SECS;
++static uint32_t sweet_log_ms;	/* boot-arg ufslogms=N (20..60000): flush every N ms instead of ufslogsecs */
+ 
+ /* Called for all console output, any context: never blocks. */
+ void sweet_log_append(const char *c, int size);
+@@ -860,7 +861,8 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 	printf("HOTDOGB LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
+ 	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, base);
+ 	for (;;) {
+-		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", hz * (int)sweet_log_secs);
++		int ticks = sweet_log_ms ? (int)((uint64_t)hz * sweet_log_ms / 1000) : hz * (int)sweet_log_secs;
++		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", ticks < 1 ? 1 : ticks);
+ 		uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
+ 		if (total == flushed) {
+ 			continue;
+@@ -914,6 +916,13 @@ sweet_log_start(void)
+ 	if (sweet_log_secs == 0 || sweet_log_secs > 60) {
+ 		sweet_log_secs = SWEET_LOG_SECS;
+ 	}
++	PE_parse_boot_argn("ufslogms", &sweet_log_ms, sizeof(sweet_log_ms));
++	if (sweet_log_ms != 0 && (sweet_log_ms < 20 || sweet_log_ms > 60000)) {
++		sweet_log_ms = 0;
++	}
++	if (sweet_log_ms != 0) {
++		printf("HOTDOGB LOG: flushing every %u ms (ufslogms)\n", sweet_log_ms);
++	}
+ 	if (kernel_thread_start(sweet_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}

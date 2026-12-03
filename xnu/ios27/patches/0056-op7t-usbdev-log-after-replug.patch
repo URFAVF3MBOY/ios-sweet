@@ -1,0 +1,28 @@
+0056: iPhone-mode USB logs again after every port event.
+
+iPhone mode on iOS 27 enumerated once (Windows: Apple iPhone, usbmux, lockdownd answered), but after the cable
+was pulled and put back Windows reported "device descriptor request failed" (code 43). The disk log could not say
+why: SweetUSBDevice logs only its first 300 events and 400 request lines, all spent on the first enumeration.
+A disconnect, bus reset or connect is now always logged (with DSTS) and starts both counts again.
+
+diff --git a/iokit/Kernel/arm/SweetUSBDevice.cpp b/iokit/Kernel/arm/SweetUSBDevice.cpp
+index fbce48b..15d01ff 100644
+--- a/iokit/Kernel/arm/SweetUSBDevice.cpp
++++ b/iokit/Kernel/arm/SweetUSBDevice.cpp
+@@ -621,6 +621,16 @@ handle_event(uint32_t ev)
+ {
+ 	if (ev & 1) {                   /* device event */
+ 		uint32_t type = (ev >> 8) & 0xf;
++		/*
++		 * 0056: the event and request logs stop after 300/400 lines, so a replug later in the boot left nothing
++		 * (Windows: "device descriptor request failed" after the first unplug, 2026-12-01). Every port event starts
++		 * them again and is logged itself.
++		 */
++		if (type <= 2) {
++			LOG("port event %u (0 disconnect, 1 reset, 2 connect) DSTS 0x%08x", type, rd(DSTS));
++			u.events = 0;
++			u.logged = 0;
++		}
+ 		if (type == 1) {
+ 			port_reset("bus reset");
+ 		} else if (type == 2) {

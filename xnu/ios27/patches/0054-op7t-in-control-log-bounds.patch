@@ -1,0 +1,25 @@
+0054: no bounds-safety panic in my IPv4 address log line (in_control).
+
+Boot 30a on b53: the first Wi-Fi join worked, then the kernel panicked ("Bounds safety trap" in in_control): the SWEET
+log line read every SIOCAIFADDR/SIOCDIFADDR through a 64-byte in_aliasreq, but SIOCDIFADDR carries a 32-byte ifreq.
+Both have the IPv4 address at byte 20; it is read from there now.
+
+diff --git a/bsd/netinet/in.c b/bsd/netinet/in.c
+index 81a6f8a..74acdcf 100644
+--- a/bsd/netinet/in.c
++++ b/bsd/netinet/in.c
+@@ -1141,7 +1141,13 @@ in_control(struct socket *so, u_long cmd, caddr_t __sized_by(IOCPARM_LEN(cmd)) d
+ 	if ((cmd == SIOCAIFADDR || cmd == SIOCDIFADDR) && ifp != NULL) {
+ 		static int sweet_in_logged;
+ 		if (sweet_in_logged++ < 100) {
+-			const uint8_t *a = (const uint8_t *)&((struct in_aliasreq *)(void *)data)->ifra_addr.sin_addr;
++			/*
++			 * 0054: the address sits 20 bytes in for both (in_aliasreq and ifreq), but SIOCDIFADDR's data is
++			 * only a 32-byte ifreq: the old cast to the 64-byte in_aliasreq was a bounds-safety trap (panic
++			 * in in_control right after the first Wi-Fi join on iOS 27, boot 30a on b53).
++			 */
++			const uint8_t *a = (const uint8_t *)data + offsetof(struct ifreq, ifr_addr) +
++			    offsetof(struct sockaddr_in, sin_addr);
+ 			char pname[20];
+ 			proc_name(proc_pid(p), pname, sizeof(pname));
+ 			printf("HOTDOGB NET: %s %s %s %u.%u.%u.%u\n", pname, if_name(ifp),

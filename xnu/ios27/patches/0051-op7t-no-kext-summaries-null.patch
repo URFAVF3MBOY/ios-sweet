@@ -1,0 +1,52 @@
+0051: opening an app no longer panics in OSKext::foreachKextInBacktrace.
+
+Boot 29y on b50 (0050 put the panic text on the disk): opening Notes panics with a kernel data abort in
+OSKext::foreachKextInBacktrace <- telemetry_backtrace_add_kexts. gLoadedKextSummaries is NULL on this phone (no
+kernelcache kexts), and the loop reads numSummaries through it. That panic hangs, which is the app-launch freeze.
+Skip the loop when there are no summaries.
+
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+index 186c3a9..b16f0f1 100644
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -15715,7 +15715,12 @@ OSKext::foreachKextInBacktrace(
+ 		IOLockLock(sKextSummariesLock);
+ 	}
+ 
+-	for (uint32_t i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
++	/*
++	 * OP7T 0051: no kext summaries on this phone (no kernelcache kexts), gLoadedKextSummaries stays NULL. Opening an
++	 * app runs telemetry_backtrace_add_kexts -> here: kernel data abort, a panic that never gets out, the phone freezes
++	 * (boot 29y on b50, Notes). The other loops over the summaries get the same check.
++	 */
++	for (uint32_t i = 0; gLoadedKextSummaries && i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		OSKextLoadedKextSummary * summary;
+ 
+ 		summary = gLoadedKextSummaries->summaries + i;
+@@ -15771,7 +15776,7 @@ OSKext::summaryForAddress(uintptr_t addr)
+ #if  __has_feature(ptrauth_calls)
+ 	addr = (uintptr_t)VM_KERNEL_STRIP_PTR(addr);
+ #endif /*  __has_feature(ptrauth_calls) */
+-	for (unsigned i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
++	for (unsigned i = 0; gLoadedKextSummaries && i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		OSKextLoadedKextSummary *summary = &gLoadedKextSummaries->summaries[i];
+ 		if (!summary->address) {
+ 			continue;
+@@ -15847,7 +15852,7 @@ OSKext::kextForAddress(const void *address)
+ 	}
+ 	if (gLoadedKextSummaries) {
+ 		IOLockLock(sKextSummariesLock);
+-		for (i = 0; i < gLoadedKextSummaries->numSummaries; i++) {
++		for (i = 0; gLoadedKextSummaries && i < gLoadedKextSummaries->numSummaries; i++) {
+ 			OSKextLoadedKextSummary *summary = gLoadedKextSummaries->summaries + i;
+ 			if (addr >= summary->address && addr < summary->address + summary->size) {
+ 				void *kextAddress = (void *)summary->address;
+@@ -15902,7 +15907,7 @@ static OSKextLoadedKextSummary *
+ findSummary(uint32_t tagID)
+ {
+ 	OSKextLoadedKextSummary * summary;
+-	for (size_t i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
++	for (size_t i = 0; gLoadedKextSummaries && i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		summary = gLoadedKextSummaries->summaries + i;
+ 		if (summary->loadTag == tagID) {
+ 			return summary;

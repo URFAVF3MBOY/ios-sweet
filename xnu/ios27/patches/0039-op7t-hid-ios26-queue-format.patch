@@ -1,0 +1,288 @@
+--- a/iokit/Kernel/arm/hid/IOHIDEvent.h
++++ b/iokit/Kernel/arm/hid/IOHIDEvent.h
+@@ -76,6 +76,8 @@
+     bool initWithTypeTimeStamp(IOHIDEventType type, UInt64 timeStamp, IOOptionBits options = 0, IOByteCount additionalCapacity=0);
+     IOByteCount getLength(UInt32 * eventCount);
+     IOByteCount appendBytes(UInt8 * bytes, IOByteCount withLength);
++    /* SWEET: iOS 26/27 queue records: a header before every event record */
++    IOByteCount appendBytes26(UInt8 * bytes, IOByteCount withLength, IOHIDEvent * root, OSData * out);
+     
+     static IOHIDEvent * _axisEvent (    IOHIDEventType          type,
+                                         UInt64                  timeStamp,
+--- a/iokit/Kernel/arm/hid/IOHIDEvent.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEvent.cpp
+@@ -24,6 +24,7 @@
+ #include <AssertMacros.h>
+ #if KERNEL
+ #include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
+ #endif /*KERNEL*/
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdocumentation"
+@@ -43,6 +44,118 @@
+ 
+ #define EXTERNAL ((unsigned int) -1)
+ 
++/*
++ * SWEET: the queue record format of the iOS 26/27 userland.
++ *
++ * IOHIDEventServicePlugin reads each queue entry with
++ * _IOHIDEventCreateWithBytesInternal, which (a) expects a 0x1c byte
++ * IOHIDSystemQueueElement header before EVERY event record, children
++ * included (children are linked by the depth byte), and (b) expects
++ * digitizer records in the new 0xa0 byte layout with double coordinates.
++ * An iOS 16 style entry (one header, contiguous 0x68 byte records) is read
++ * as a hand with no fingers, so touches are dropped silently.
++ * The in-memory events keep the iOS 16 layout; only the bytes written to
++ * the queue change. Boot-arg sweethidabi=16 gives the old format back.
++ * New digitizer record: +0 size, +4 type, +8 options, +12 depth,
++ * +16/+24/+32 x/y/z (double), +40 index, transducerType, identity,
++ * eventMask, childEventMask, buttonMask (u32 each), +64 pressure,
++ * +72 auxPressure, +80 twist (double), +88 orientationType (u32),
++ * +96 six orientation doubles, +144 generationCount, willUpdateMask,
++ * didUpdateMask (u32 each).
++ */
++#define SWEET_DIGITIZER26_SIZE  0xa0
++
++static UInt32
++sweetHIDAbi(void)
++{
++    static UInt32 abi = 0;
++
++    if (!abi) {
++        UInt32 v = 26;
++#if KERNEL
++        PE_parse_boot_argn("sweethidabi", &v, sizeof(v));
++#endif
++        abi = v ? v : 26;
++    }
++    return abi;
++}
++
++/* IOFixed (16.16) to the bits of an IEEE double, integers only (no FP in the kernel). */
++static uint64_t
++sweetFixedToDoubleBits(int32_t v)
++{
++    uint64_t mag, sign;
++    int msb;
++
++    if ((uint32_t)v == 0x80000000U) {
++        return 0x7ff8000000000000ULL;   /* NaN */
++    }
++    if (v == 0) {
++        return 0;
++    }
++    sign = (v < 0) ? 1 : 0;
++    mag = (v < 0) ? (uint64_t)(-(int64_t)v) : (uint64_t)v;
++    msb = 63 - __builtin_clzll(mag);
++    return (sign << 63) | ((uint64_t)(msb - 16 + 1023) << 52) |
++           ((mag << (52 - msb)) & 0xfffffffffffffULL);
++}
++
++static void
++sweetPut32(uint8_t *p, uint32_t v)
++{
++    bcopy(&v, p, sizeof(v));
++}
++
++static void
++sweetPutFixed(uint8_t *p, int32_t v)
++{
++    uint64_t d = sweetFixedToDoubleBits(v);
++
++    bcopy(&d, p, sizeof(d));
++}
++
++/* One iOS 16 digitizer record to the iOS 26 record. */
++static void
++sweetDigitizerTo26(const IOHIDEventData *src, uint8_t *out)
++{
++    const IOHIDDigitizerEventData *d = (const IOHIDDigitizerEventData *)src;
++    int32_t orient[6];
++    uint32_t options;
++
++    bcopy(&d->orientation, orient, sizeof(orient));
++    bcopy(&d->options, &options, sizeof(options));
++    bzero(out, SWEET_DIGITIZER26_SIZE);
++    sweetPut32(out + 0, SWEET_DIGITIZER26_SIZE);
++    sweetPut32(out + 4, (uint32_t)d->type);
++    sweetPut32(out + 8, options);
++    out[12] = d->depth;
++    sweetPutFixed(out + 16, d->position.x);
++    sweetPutFixed(out + 24, d->position.y);
++    sweetPutFixed(out + 32, d->position.z);
++    sweetPut32(out + 40, d->transducerIndex);
++    sweetPut32(out + 44, d->transducerType);
++    sweetPut32(out + 48, d->identity);
++    sweetPut32(out + 52, d->eventMask);
++    sweetPut32(out + 56, d->childEventMask);
++    sweetPut32(out + 60, d->buttonMask);
++    sweetPutFixed(out + 64, d->pressure);
++    sweetPutFixed(out + 72, d->auxPressure);
++    sweetPutFixed(out + 80, d->twist);
++    sweetPut32(out + 88, d->orientationType);
++    for (int i = 0; i < 6; i++) {
++        sweetPutFixed(out + 96 + 8 * i, orient[i]);
++    }
++    sweetPut32(out + 144, d->generationCount);
++    sweetPut32(out + 148, d->willUpdateMask);
++    sweetPut32(out + 152, d->didUpdateMask);
++}
++
++static IOByteCount
++sweetWireSize(const IOHIDEventData *d)
++{
++    return (d->type == kIOHIDEventTypeDigitizer) ? (IOByteCount)SWEET_DIGITIZER26_SIZE : (IOByteCount)d->size;
++}
++
+ #define super OSObject
+ #define COMPILER_BARRIER() __asm__ __volatile__("" ::: "memory")
+ 
+@@ -1413,6 +1526,10 @@
+ //==============================================================================
+ void IOHIDEvent::appendChild(IOHIDEvent *childEvent)
+ {
++    if (sweetHIDAbi() >= 26) {
++        /* SWEET: the iOS 26 reader links children by the depth byte */
++        childEvent->_data->depth = _data->depth + 1;
++    }
+     if (!_children) {
+         const OSObject *events[] = { childEvent };
+ 
+@@ -1548,6 +1665,27 @@
+ //==============================================================================
+ IOByteCount IOHIDEvent::getLength(UInt32 * count)
+ {
++    if (sweetHIDAbi() >= 26) {
++        /* SWEET: a header before every event record, wire size per record */
++        IOByteCount len26 = sizeof(IOHIDSystemQueueElement) + sweetWireSize(_data);
++
++        if ( _children )
++        {
++            UInt32 n = _children->getCount();
++
++            for (UInt32 i = 0; i < n; i++) {
++                IOHIDEvent *child = (IOHIDEvent *)_children->getObject(i);
++
++                if (child) {
++                    len26 += child->getLength(count);
++                }
++            }
++        }
++        if ( count )
++            *count = *count + 1;
++        return len26;
++    }
++
+     IOByteCount length = _data->size;
+ 
+     length += sizeof(IOHIDSystemQueueElement);
+@@ -1604,6 +1742,58 @@
+ }
+ 
+ //==============================================================================
++// IOHIDEvent::appendBytes26
++// SWEET: header + record for this event, then for every child. Into bytes, or
++// onto out when out is set. Returns the bytes written (0: does not fit).
++//==============================================================================
++IOByteCount IOHIDEvent::appendBytes26(UInt8 * bytes, IOByteCount withLength, IOHIDEvent * root, OSData * out)
++{
++    IOHIDSystemQueueElement qe;
++    uint8_t                 rec[SWEET_DIGITIZER26_SIZE];
++    const void *            recp = _data;
++    IOByteCount             recSize = _data->size;
++    IOByteCount             size;
++
++    if (_data->type == kIOHIDEventTypeDigitizer) {
++        sweetDigitizerTo26(_data, rec);
++        recp = rec;
++        recSize = SWEET_DIGITIZER26_SIZE;
++    }
++    size = sizeof(qe) + recSize;
++    if (!out && size > withLength) {
++        return 0;
++    }
++
++    bzero(&qe, sizeof(qe));
++    qe.timeStamp       = _timeStamp;
++    qe.senderID        = _senderID ? _senderID : root->_senderID;
++    qe.options         = _options;
++    qe.attributeLength = 0;
++    qe.eventCount      = root->_eventCount;
++    if (out) {
++        out->appendBytes(&qe, sizeof(qe));
++        out->appendBytes(recp, (unsigned int)recSize);
++    } else {
++        bcopy(&qe, bytes, sizeof(qe));
++        bcopy(recp, bytes + sizeof(qe), recSize);
++    }
++
++    if ( _children )
++    {
++        UInt32 n = _children->getCount();
++
++        for (UInt32 i = 0; i < n; i++) {
++            IOHIDEvent *child = (IOHIDEvent *)_children->getObject(i);
++
++            if (child) {
++                size += child->appendBytes26(bytes ? bytes + size : NULL, withLength - size, root, out);
++            }
++        }
++    }
++    return size;
++}
++
++//==============================================================================
+ // IOHIDEvent::withBytes
+ //==============================================================================
+ IOHIDEvent * IOHIDEvent::withBytes(     const void *            bytes,
+@@ -1725,6 +1915,10 @@
+     
+     if ( withLength < sizeof(IOHIDSystemQueueElement) )
+         return 0;
++
++    if (sweetHIDAbi() >= 26) {
++        return appendBytes26((UInt8 *)bytes, withLength, this, NULL);
++    }
+     
+     queueElement    = (IOHIDSystemQueueElement *)bytes;
+ 
+@@ -1747,6 +1941,11 @@
+     
+     result = OSData::withCapacity((unsigned int)getLength());
+     require(result, exit);
++
++    if (sweetHIDAbi() >= 26) {
++        appendBytes26(NULL, 0, this, result);
++        goto exit;
++    }
+     
+     queueElement.timeStamp         = _timeStamp;
+     queueElement.options           = _options;
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -533,6 +533,8 @@
+ 		child->setIntegerValue(kIOHIDEventFieldDigitizerIdentity, i + 2);
+ 		child->setIntegerValue(kIOHIDEventFieldDigitizerTouch, d);
+ 		child->setIntegerValue(kIOHIDEventFieldDigitizerEventMask, mask);
++		/* backboardd copies this field into the touches it delivers */
++		child->setIntegerValue(kIOHIDEventFieldDigitizerIsDisplayIntegrated, 1);
+ 		collection->appendChild(child);
+ 		child->release();
+ 		cmask |= mask;
+@@ -548,12 +550,13 @@
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerRange, any);
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerTouch, any);
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerEventMask, cmask);
++	collection->setIntegerValue(kIOHIDEventFieldDigitizerIsDisplayIntegrated, 1);
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, any ? 1 : 0);
+ 	IOLockUnlock(fLock);
+ 
+ 	if (was != down) {
+-		IOLog("HOTDOGB HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y,
+-		    fEdge[finger] ? " edge" : "");
++		IOLog("HOTDOGB HID: touch %d %s at %d,%d%s len=%u\n", finger, down ? "down" : "up", x, y,
++		    fEdge[finger] ? " edge" : "", (unsigned)collection->getLength());
+ 	}
+ 	dispatchEvent(collection);
+ 	collection->release();

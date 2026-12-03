@@ -1,0 +1,137 @@
+0047: soft watchdog on the timer tick: tell "pet thread starved" from "every CPU stopped".
+
+The APSS watchdog patch (0041) pets from a plain kernel thread, so every symptom you have collected (the log flush,
+sweethangdump and the pet thread all going silent) is a thread that stopped running. That is the same in two cases:
+  1. a deadlock, or a spin with interrupts masked, on every core that matters: timer interrupts stop, and
+  2. starvation / a lock held by something that does not run: timer interrupts keep coming, the threads do not.
+The timer tick (SWEET_VTIMER_INTID in sleh_irq) is the one interrupt this kernel already takes on every CPU, so it can
+act as the bark: each tick records the interrupted PC of its CPU and checks when the pet thread last ran. With
+boot-arg sweetsoftdog=N (N s; needs sweetwdt so the pet thread exists) the CPU that notices panics with
+"SWEET softdog: WDT pet thread silent ... c0 pc 0x... -12ms c1 ..." through 0010's panic screen. Symbolize the PCs
+with the unslid kernel.
+  panic text   -> case 2: the PCs and ages show what every CPU was doing at its last tick (a CPU whose age keeps growing
+                  stopped ticking earlier: stuck with interrupts masked while the others still run)
+  no text, reset at the bite -> case 1.
+No boot-arg: nothing changes. Not built into XNU here; the C++ uses snprintf/panic/absolutetime_to_nanoseconds with the
+<kern/clock.h>, <kern/debug.h>, <libkern/libkern.h> includes, check they resolve in iokit/Kernel/arm.
+
+--- a/iokit/Kernel/arm/SweetSocWatchdog.cpp
++++ b/iokit/Kernel/arm/SweetSocWatchdog.cpp
+@@ -16,6 +16,9 @@
+ #if defined(SWEET)
+ #include <IOKit/IOLib.h>
+ #include <pexpert/pexpert.h>
++#include <kern/clock.h>
++#include <kern/debug.h>
++#include <libkern/libkern.h>
+ 
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ 
+@@ -28,6 +31,76 @@
+ #define SWEET_WDT_HZ    32765   /* sleep clock, assumed (IOS-26-Hot uses the same), unverified */
+ #define SWEET_WDT_PET_S 3
+ 
++/*
++ * Soft watchdog (boot-arg sweetsoftdog=N, N s; needs sweetwdt): the pet thread below stamps the time each time it
++ * runs, and every CPU checks that stamp on its timer tick (sleh_irq, SWEET_VTIMER_INTID branch). If the pet
++ * thread has not run for N s while timer interrupts still arrive, the CPU that notices panics with the last
++ * interrupted PC of every CPU, long before the hardware bite resets the SoC.
++ *   panic text appears: the pet thread is starved or blocked (not a masked-interrupt deadlock on every CPU);
++ *                       the per-CPU PCs show who owns the CPUs and what the blocked ones were doing.
++ *   no panic, reset at bite: every CPU stopped taking timer interrupts (masked / dead): a real deadlock.
++ */
++#define SWEET_SD_NCPU 8
++
++static volatile uint64_t sweet_sd_last;                 /* mach_absolute_time of the last pet, 0 = off */
++static uint64_t sweet_sd_limit;                         /* absolute-time ticks */
++static uint32_t sweet_sd_secs;
++static volatile uint32_t sweet_sd_fired;
++static volatile uint64_t sweet_sd_tick_pc[SWEET_SD_NCPU];
++static volatile uint64_t sweet_sd_tick_at[SWEET_SD_NCPU];
++
++static void
++sweet_softdog_pet(void)
++{
++	if (sweet_sd_limit != 0) {
++		sweet_sd_last = mach_absolute_time();
++	}
++}
++
++static void
++sweet_softdog_arm(uint32_t secs)
++{
++	if (secs == 0) {
++		return;
++	}
++	sweet_sd_secs = secs;
++	nanoseconds_to_absolutetime((uint64_t)secs * NSEC_PER_SEC, &sweet_sd_limit);
++	sweet_sd_last = mach_absolute_time();
++}
++
++/* Timer interrupt context, interrupts masked: no allocation, no locks, no printf. */
++extern "C" void
++sweet_softdog_tick(unsigned cpu, uint64_t pc)
++{
++	uint64_t now = mach_absolute_time();
++	if (cpu < SWEET_SD_NCPU) {
++		sweet_sd_tick_pc[cpu] = pc;
++		sweet_sd_tick_at[cpu] = now;
++	}
++	uint64_t last = sweet_sd_last;
++	if (last == 0 || now - last < sweet_sd_limit) {
++		return;
++	}
++	if (__atomic_exchange_n(&sweet_sd_fired, 1, __ATOMIC_RELAXED)) {
++		return;
++	}
++	char msg[480];
++	uint64_t silent_ns = 0;
++	absolutetime_to_nanoseconds(now - last, &silent_ns);
++	int n = snprintf(msg, sizeof(msg), "SWEET softdog: WDT pet thread silent %llu ms (limit %u s), noticed on cpu%u pc 0x%llx;",
++		silent_ns / 1000000, sweet_sd_secs, cpu, pc);
++	for (unsigned c = 0; c < SWEET_SD_NCPU && n > 0 && n < (int)sizeof(msg) - 48; c++) {
++		uint64_t at = sweet_sd_tick_at[c];
++		if (at == 0) {
++			continue;
++		}
++		uint64_t age_ns = 0;
++		absolutetime_to_nanoseconds(now - at, &age_ns);
++		n += snprintf(msg + n, sizeof(msg) - n, " c%u pc 0x%llx -%llums", c, sweet_sd_tick_pc[c], age_ns / 1000000);
++	}
++	panic("%s", msg);
++}
++
+ static void
+ sweet_soc_wdt_thread(void *arg)
+ {
+@@ -36,6 +109,7 @@
+ 	PE_parse_boot_argn("sweetwdtstop", &stop_s, sizeof(stop_s));
+ 	for (uint32_t t = 0; stop_s == 0 || t < stop_s; t += SWEET_WDT_PET_S) {
+ 		wdt[SWEET_WDT_RST / 4] = 1;
++		sweet_softdog_pet();
+ 		IOSleep(SWEET_WDT_PET_S * 1000);
+ 	}
+ 	IOLog("HOTDOGB WDT: sweetwdtstop=%u reached, no more pets, reset follows\n", stop_s);
+@@ -76,6 +150,9 @@
+ 		    wdt[SWEET_WDT_BARK / 4], wdt[SWEET_WDT_BITE / 4]);
+ 	}
+ 	wdt[SWEET_WDT_RST / 4] = 1;
++	uint32_t soft_s = 0;
++	PE_parse_boot_argn("sweetsoftdog", &soft_s, sizeof(soft_s));
++	sweet_softdog_arm(soft_s);
+ 	IOCreateThread(sweet_soc_wdt_thread, (void *)wdt);
+ 	IOLog("HOTDOGB WDT: petting every %d s\n", SWEET_WDT_PET_S);
+ }
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3394,5 +3394,10 @@
+ 		rtclock_intr(TRUE);
+ 		ml_interrupt_masked_debug_end();
+ 		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++		{
++			/* OP7T 0047: soft watchdog check on every CPU's timer tick; see SweetSocWatchdog.cpp. */
++			extern void sweet_softdog_tick(unsigned cpu, uint64_t pc);
++			sweet_softdog_tick((unsigned)cdp->cpu_number, get_saved_state_pc(state));
++		}
+ 	} else if (intid < 16) {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);

@@ -1,0 +1,161 @@
+0053: Wi-Fi records in iOS 27.2's sizes (scan request, join, scan result, ASSOC_DONE).
+
+wifid of iOS 27.2 talks to en0 through the old Apple80211 ioctls (its IOKit user client open fails, then it falls
+back), but four records grew since iOS 16.5 and the driver refused or misread them: the scan request (5528 bytes,
+EINVAL before, so no network was ever listed), the join (656 bytes, the authentication numbers are u32 now so the
+rest moved by 4), the scan result (2280 bytes, needs a time stamp at 0x8d0 or auto-join treats every network as
+stale) and the ASSOC_DONE event (a 540-byte record; zero = ask JOIN_RESULT). The layouts are the ones ios-guacamole
+measured on the same build (24B119); the code is mine. kern_event.c lets an event use a cluster for the 540 bytes.
+
+diff --git a/bsd/dev/redwood_apple80211.c b/bsd/dev/redwood_apple80211.c
+index 6a054d1..7393f4f 100644
+--- a/bsd/dev/redwood_apple80211.c
++++ b/bsd/dev/redwood_apple80211.c
+@@ -32,6 +32,7 @@
+  * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
+  */
+ #include <kern/clock.h>
++#include <mach/mach_time.h>
+ #include <kern/kalloc.h>
+ #include <kern/locks.h>
+ #include <kern/thread_call.h>
+@@ -255,6 +256,23 @@ give(const struct apple80211req *request, const void *data, size_t length)
+ 	       request->req_len);
+ }
+ 
++/*
++ * 0053: the iOS 27.2 forms of four records (IO80211.framework of 24B119; layouts as ios-guacamole measured them):
++ *  - SCAN_REQ is 5528 bytes: the 16.5 record (5456) unchanged, then 72 bytes I do not use.
++ *  - ASSOCIATE is 656 bytes: the two authentication numbers grew to u32 (+0x8, +0xc), so the name length and all
++ *    that follows sit 4 bytes later than in 16.5 (name length +0x10 ... key +0x4c).
++ *  - a scan result is 2280 bytes: the 16.5 record, then a u64 time stamp at 0x8d0 (when the network was last heard,
++ *    in nanoseconds of mach_absolute_time). Left 0, CoreWiFi thinks every network is old and auto-join drops all.
++ *  - ASSOC_DONE carries a 540-byte record; all zero = "ask JOIN_RESULT". Shorter, IO80211 reads its own 0xaa fill
++ *    there and fails every join with -3902. Needs the bigger kernel event (kern_event.c, same patch).
++ * Before this, wifid's scans got EINVAL and Settings listed no network.
++ */
++#define SCAN_REQUEST_27_SIZE    5528u
++#define ASSOC_27_SIZE           656u
++#define SCAN_RESULT_27_SIZE     2280u
++#define SCAN_RESULT_27_STAMP    0x8d0u
++#define ASSOC_DONE_27_SIZE      540u
++
+ /* An access point in the form a scan's result has; the caller has said how much room for elements there is. */
+ static int
+ give_network(const struct apple80211req *request, const struct redwood_sta_bss *bss)
+@@ -296,7 +314,24 @@ give_network(const struct apple80211req *request, const struct redwood_sta_bss *
+ 			}
+ 		}
+ 	}
+-	error = give(request, result, sizeof(*result));
++	if (request->req_len >= SCAN_RESULT_27_SIZE) {
++		/* 0053: iOS 27's longer record, with the time this network was last heard */
++		uint8_t *longer = kalloc_data(SCAN_RESULT_27_SIZE, Z_WAITOK | Z_ZERO);
++		uint64_t now = mach_absolute_time(), ago = 0, heard_ns = 0;
++
++		if (longer == NULL) {
++			kfree_data(result, sizeof(*result));
++			return ENOMEM;
++		}
++		nanoseconds_to_absolutetime((uint64_t)bss->age_ms * NSEC_PER_MSEC, &ago);
++		absolutetime_to_nanoseconds(now > ago ? now - ago : 0, &heard_ns);
++		memcpy(longer, result, sizeof(*result));
++		memcpy(longer + SCAN_RESULT_27_STAMP, &heard_ns, sizeof(heard_ns));
++		error = give(request, longer, SCAN_RESULT_27_SIZE);
++		kfree_data(longer, SCAN_RESULT_27_SIZE);
++	} else {
++		error = give(request, result, sizeof(*result));
++	}
+ 	kfree_data(result, sizeof(*result));
+ 	return error;
+ }
+@@ -490,7 +525,7 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
+ 	unsigned unknown = 0;
+ 	int error;
+ 
+-	if (request->req_len != sizeof(*asked)) {
++	if (request->req_len != sizeof(*asked) && request->req_len != SCAN_REQUEST_27_SIZE) {      /* (0053) */
+ 		return EINVAL;
+ 	}
+ 	if (!redwood_sta_present()) {
+@@ -551,8 +586,37 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
+ 	}
+ 	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
+ 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
+-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
+-		error = asked == NULL || what == NULL ? ENOMEM : error;
++	if (asked == NULL || what == NULL) {
++		error = ENOMEM;
++		goto out;
++	}
++	if (request->req_len == ASSOC_27_SIZE) {
++		/* 0053: iOS 27's record, turned into the 16.5 one the rest of this function reads */
++		uint8_t *raw = kalloc_data(ASSOC_27_SIZE, Z_WAITOK | Z_ZERO);
++		uint32_t auth[2];
++		uint8_t *to = (uint8_t *)asked;
++
++		if (raw == NULL) {
++			error = ENOMEM;
++			goto out;
++		}
++		error = copyin(request->req_data, raw, ASSOC_27_SIZE);
++		if (error == 0) {
++			memcpy(to + offsetof(struct apple80211_assoc, version), raw, 4);
++			memcpy(to + offsetof(struct apple80211_assoc, mode), raw + 4, 2);
++			memcpy(auth, raw + 8, sizeof(auth));
++			asked->auth_lower = (uint16_t)auth[0];
++			asked->auth_upper = (uint16_t)auth[1];
++			/* name length .. end of the key: one block, 4 bytes further on in iOS 27 */
++			memcpy(to + offsetof(struct apple80211_assoc, ssid_length), raw + 0x10,
++			    offsetof(struct apple80211_assoc, rest) - offsetof(struct apple80211_assoc, ssid_length));
++		}
++		memset_s(raw, ASSOC_27_SIZE, 0, ASSOC_27_SIZE);
++		kfree_data(raw, ASSOC_27_SIZE);
++		if (error != 0) {
++			goto out;
++		}
++	} else if ((error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
+ 		goto out;
+ 	}
+ 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
+@@ -796,7 +860,10 @@ redwood_apple80211_event(enum redwood_sta_event event, int status)
+ 		lck_mtx_lock(&apple80211_lock);
+ 		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
+ 		lck_mtx_unlock(&apple80211_lock);
+-		post(EVENT_ASSOC_DONE, NULL, 0);
++		{
++			static const uint8_t ask_join_result[ASSOC_DONE_27_SIZE];       /* 0053: all zero */
++			post(EVENT_ASSOC_DONE, ask_join_result, sizeof(ask_join_result));
++		}
+ 		break;
+ 	case REDWOOD_STA_LINK: {
+ 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+index a7b2742..097b893 100644
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -8922,12 +8922,24 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+ 		total_size += event_msg->dv[i].data_length;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * OP7T 0053: iOS 27's IO80211 wants a 540-byte record with the Wi-Fi ASSOC_DONE event (bsd/dev/
++	 * redwood_apple80211.c); one mbuf holds less. Events up to a cluster go in a cluster.
++	 */
++	if (total_size > MCLBYTES) {
++		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
++		return EMSGSIZE;
++	}
++	m = total_size > MLEN ? m_getcl(wait, MT_DATA, 0) : m_get(wait, MT_DATA);
++#else
+ 	if (total_size > MLEN) {
+ 		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
+ 		return EMSGSIZE;
+ 	}
+ 
+ 	m = m_get(wait, MT_DATA);
++#endif
+ 	if (m == 0) {
+ 		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
+ 		return ENOMEM;

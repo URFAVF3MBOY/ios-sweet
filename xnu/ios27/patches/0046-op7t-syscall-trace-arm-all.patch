@@ -1,0 +1,68 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index d316b4e..5620afe 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -3155,6 +3155,11 @@ again:
+ 		if (error == 0 && sweet_execlog) {
+ 			printf("HOTDOGB EXEC: %s\n", path);
+ 		}
++		if (error == 0) {
++			extern void sweet_sysall_exec(const char *base);     /* 0046: bsd/dev/arm/systemcalls.c */
++
++			sweet_sysall_exec(base);
++		}
+ 	}
+ #endif
+ 	SWEET_XSTAGE(imgp, "exec_check_permissions done", error);
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index f89a4ac..20e8cad 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -44,6 +44,36 @@ extern void dtrace_systrace_syscall_return(unsigned short, int, int *);
+ extern void
+ unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * proc);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * 0046: boot-arg sweetsysarm=WORD (default none = always armed): sweetsysall= (0045) logs nothing until a process
++ * whose name contains WORD has been exec'd (kern_exec.c calls sweet_sysall_exec), so that sweetsysall=* is not
++ * used up by boot (sweetsysarm=uiopen: everything from the uiopen that triggers the freeze).
++ */
++static volatile int sweet_sysall_arm_state;     /* 0 unparsed, 1 always armed, 2 waiting, 3 armed */
++static char sweet_sysall_arm_word[32];
++
++static bool
++sweet_sysall_armed(void)
++{
++	if (__improbable(sweet_sysall_arm_state == 0)) {
++		sweet_sysall_arm_word[0] = '\0';
++		(void)PE_parse_boot_argn("sweetsysarm", sweet_sysall_arm_word, sizeof(sweet_sysall_arm_word));
++		sweet_sysall_arm_state = sweet_sysall_arm_word[0] ? 2 : 1;
++	}
++	return sweet_sysall_arm_state != 2;
++}
++
++void
++sweet_sysall_exec(const char *base)
++{
++	if (sweet_sysall_arm_state == 2 && strnstr(base, sweet_sysall_arm_word, strlen(base) + 1) != NULL) {
++		sweet_sysall_arm_state = 3;
++		printf("HOTDOGB SYSALL: armed by exec of %s\n", base);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
+ static int      arm_get_u32_syscall_args(uthread_t, arm_saved_state32_t *, const struct sysent *);
+ static void     arm_prepare_u32_syscall_return(const struct sysent *, arm_saved_state_t *, uthread_t, int);
+@@ -194,8 +224,8 @@ unix_syscall(
+ 			(void)PE_parse_boot_argn("sweetsysall", sa_list, sizeof(sa_list));
+ 			sa_state = (sa_list[0] != '\0' && sa_list[0] != '-') ? 2 : 1;
+ 		}
+-		if (__improbable(sa_state == 2 && sa_count < 30000)) {
+-			bool sa_match = false;
++		if (__improbable(sa_state == 2 && sa_count < 100000 && sweet_sysall_armed())) {
++			bool sa_match = (sa_list[0] == '*');    /* 0046: sweetsysall=* logs every process */
+ 
+ 			for (const char *w = sa_list; *w && !sa_match;) {
+ 				size_t len = 0;

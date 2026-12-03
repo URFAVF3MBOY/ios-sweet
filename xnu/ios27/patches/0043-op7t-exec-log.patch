@@ -1,0 +1,28 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 26d7461..e8124c7 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -3064,6 +3064,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	if (error == 0) {      /* 0118: sweetdeny= (sweet_exec_denied) */
+ 		const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY), *base = path;
++		static int sweet_execlog = -1;
+ 
+ 		for (const char *c = path; *c; c++) {
+ 			if (*c == '/') {
+@@ -3078,6 +3079,15 @@
+ 			}
+ 			error = EACCES;
+ 		}
++		if (sweet_execlog < 0) {       /* 0043: boot-arg sweetexeclog=1 logs every exec */
++			uint32_t v = 0;
++
++			PE_parse_boot_argn("sweetexeclog", &v, sizeof(v));
++			sweet_execlog = v ? 1 : 0;
++		}
++		if (error == 0 && sweet_execlog) {
++			printf("HOTDOGB EXEC: %s\n", path);
++		}
+ 	}
+ #endif
+ 	if (error) {
